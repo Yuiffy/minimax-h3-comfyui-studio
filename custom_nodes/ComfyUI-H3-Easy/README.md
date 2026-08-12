@@ -31,6 +31,10 @@ Administrators can create users, disable accounts, and reset passwords from the
 `用户管理` button in H3 Studio. Loopback access (`127.0.0.1`) is treated as the
 local administrator recovery path.
 
+On a trusted internal LAN, new users may also self-register from the login page.
+Self-registration always creates an ordinary user; it can never grant admin
+permissions. Registration is rate-limited per client address.
+
 Privacy-aware integrations should use `/h3_easy/api/queue`,
 `/h3_easy/api/history`, and `/h3_easy/api/history/{prompt_id}` after logging in.
 The raw ComfyUI APIs remain available only to administrators.

@@ -99,6 +99,15 @@
     loginPassword: document.querySelector("#login-password"),
     loginError: document.querySelector("#login-error"),
     loginSubmit: document.querySelector("#login-submit"),
+    showRegister: document.querySelector("#show-register"),
+    showLogin: document.querySelector("#show-login"),
+    registerForm: document.querySelector("#register-form"),
+    registerUsername: document.querySelector("#register-username"),
+    registerDisplayName: document.querySelector("#register-display-name"),
+    registerPassword: document.querySelector("#register-password"),
+    registerPasswordConfirm: document.querySelector("#register-password-confirm"),
+    registerError: document.querySelector("#register-error"),
+    registerSubmit: document.querySelector("#register-submit"),
     adminDialog: document.querySelector("#admin-dialog"),
     adminClose: document.querySelector("#admin-close"),
     adminCreateForm: document.querySelector("#admin-create-form"),
@@ -1123,6 +1132,46 @@
     }
   }
 
+  function toggleAuthForm(showRegister) {
+    elements.loginForm.hidden = showRegister;
+    elements.registerForm.hidden = !showRegister;
+    elements.loginError.textContent = "";
+    elements.registerError.textContent = "";
+    (showRegister ? elements.registerUsername : elements.loginUsername).focus();
+  }
+
+  async function handleRegister(event) {
+    event.preventDefault();
+    elements.registerError.textContent = "";
+    if (elements.registerPassword.value !== elements.registerPasswordConfirm.value) {
+      elements.registerError.textContent = "两次输入的密码不一致";
+      return;
+    }
+    elements.registerSubmit.disabled = true;
+    try {
+      const response = await fetch("/h3_easy/api/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: elements.registerUsername.value.trim(),
+          display_name: elements.registerDisplayName.value.trim(),
+          password: elements.registerPassword.value,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "注册失败");
+      applySession(data);
+      elements.registerForm.reset();
+      toggleAuthForm(false);
+      connectSocket();
+      showToast("账号已创建，已进入个人空间");
+    } catch (error) {
+      elements.registerError.textContent = error.message || String(error);
+    } finally {
+      elements.registerSubmit.disabled = false;
+    }
+  }
+
   async function logout() {
     try { await apiFetch("/h3_easy/api/logout", { method: "POST" }); } catch { /* session is cleared locally regardless */ }
     state.jobs.clear();
@@ -1217,6 +1266,9 @@
 
   function bindEvents() {
     elements.loginForm.addEventListener("submit", handleLogin);
+    elements.registerForm.addEventListener("submit", handleRegister);
+    elements.showRegister.addEventListener("click", () => toggleAuthForm(true));
+    elements.showLogin.addEventListener("click", () => toggleAuthForm(false));
     elements.logout.addEventListener("click", logout);
     elements.adminUsersButton.addEventListener("click", openAdminUsers);
     elements.adminClose.addEventListener("click", () => elements.adminDialog.close());

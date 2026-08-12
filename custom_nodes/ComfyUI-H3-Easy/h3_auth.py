@@ -56,10 +56,17 @@ ALLOWED_MODELS = {
     "minimax_h3_audio_vae_fp32.safetensors",
 }
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
-PUBLIC_PATHS = {"/h3_easy/app", "/h3_easy/app/", "/h3_easy/api/session", "/h3_easy/api/login"}
+PUBLIC_PATHS = {
+    "/h3_easy/app",
+    "/h3_easy/app/",
+    "/h3_easy/api/session",
+    "/h3_easy/api/login",
+    "/h3_easy/api/register",
+}
 PUBLIC_PREFIXES = ("/extensions/ComfyUI-H3-Easy/app/",)
 _db_lock = threading.RLock()
 _login_attempts: dict[str, list[float]] = {}
+_register_attempts: dict[str, list[float]] = {}
 _registered = False
 
 
@@ -253,14 +260,22 @@ def _set_session_cookie(response: web.StreamResponse, token: str) -> None:
     )
 
 
-def _rate_limit_login(request: web.Request) -> None:
+def _rate_limit(request: web.Request, attempts: dict[str, list[float]], limit: int, message: str) -> None:
     key = request.remote or "unknown"
     now = time.time()
-    recent = [stamp for stamp in _login_attempts.get(key, []) if now - stamp < 600]
-    if len(recent) >= 10:
-        raise web.HTTPTooManyRequests(text="登录尝试过多，请十分钟后再试")
+    recent = [stamp for stamp in attempts.get(key, []) if now - stamp < 600]
+    if len(recent) >= limit:
+        raise web.HTTPTooManyRequests(text=message)
     recent.append(now)
-    _login_attempts[key] = recent
+    attempts[key] = recent
+
+
+def _rate_limit_login(request: web.Request) -> None:
+    _rate_limit(request, _login_attempts, 10, "登录尝试过多，请十分钟后再试")
+
+
+def _rate_limit_register(request: web.Request) -> None:
+    _rate_limit(request, _register_attempts, 5, "注册次数过多，请十分钟后再试")
 
 
 def _authenticate(username: str, password: str) -> dict[str, Any] | None:
@@ -583,6 +598,25 @@ def register_h3_auth(server) -> None:
         if not user:
             return web.json_response({"error": "用户名或密码错误"}, status=401)
         _login_attempts.pop(request.remote or "unknown", None)
+        token, csrf = _create_session(int(user["id"]))
+        response = web.json_response({"authenticated": True, "user": user, "csrf_token": csrf})
+        _set_session_cookie(response, token)
+        return response
+
+    @routes.post("/h3_easy/api/register")
+    async def register(request):
+        _rate_limit_register(request)
+        data = await request.json()
+        try:
+            user = await asyncio.to_thread(
+                _create_user,
+                str(data.get("username", "")),
+                str(data.get("display_name", "")),
+                str(data.get("password", "")),
+                "user",
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         token, csrf = _create_session(int(user["id"]))
         response = web.json_response({"authenticated": True, "user": user, "csrf_token": csrf})
         _set_session_cookie(response, token)

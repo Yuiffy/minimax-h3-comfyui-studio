@@ -290,6 +290,8 @@ button:disabled { cursor: not-allowed; opacity: .52; }
 .login-card input:focus, .admin-create input:focus, .admin-create select:focus { border-color: #7569e8; }
 .login-card .primary-button { width: 100%; }
 .login-error { min-height: 16px; color: #ef98a1; font-size: 10px; }
+.login-switch { padding: 4px; border: 0; background: transparent; color: #a8a0ff; cursor: pointer; font-size: 10px; text-align: center; }
+.login-switch:hover { color: #d2ceff; }
 
 .admin-dialog { width: min(900px,calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; overflow: auto; border: 1px solid var(--line-strong); border-radius: 20px; background: #11141b; color: var(--text); box-shadow: 0 30px 100px rgba(0,0,0,.6); }
 .admin-dialog::backdrop { background: rgba(5,7,10,.78); backdrop-filter: blur(5px); }

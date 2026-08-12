@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d12">
   <title>H3 创作台</title>
-  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260812-1">
+  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260812-2">
 </head>
 <body>
   <header class="topbar">
@@ -210,6 +210,22 @@
       <label><span>密码</span><input id="login-password" type="password" autocomplete="current-password" required></label>
       <div class="login-error" id="login-error" role="alert"></div>
       <button class="primary-button" id="login-submit" type="submit"><span>登录</span><b>→</b></button>
+      <button class="login-switch" id="show-register" type="button">第一次使用？创建个人账号</button>
+    </form>
+    <form class="login-card" id="register-form" hidden>
+      <span class="brand-mark">H3</span>
+      <div>
+        <span class="eyebrow">CREATE ACCOUNT</span>
+        <h2>创建个人账号</h2>
+        <p>账号仅用于内部局域网。注册后只能查看自己的素材、任务和视频。</p>
+      </div>
+      <label><span>用户名</span><input id="register-username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]+" autocomplete="username" required placeholder="字母、数字、点、下划线或连字符"></label>
+      <label><span>显示名称</span><input id="register-display-name" maxlength="50" autocomplete="name" required placeholder="例如 张三"></label>
+      <label><span>密码</span><input id="register-password" type="password" minlength="10" autocomplete="new-password" required placeholder="至少 10 位"></label>
+      <label><span>确认密码</span><input id="register-password-confirm" type="password" minlength="10" autocomplete="new-password" required></label>
+      <div class="login-error" id="register-error" role="alert"></div>
+      <button class="primary-button" id="register-submit" type="submit"><span>注册并登录</span><b>→</b></button>
+      <button class="login-switch" id="show-login" type="button">已有账号？返回登录</button>
     </form>
   </section>
 
@@ -227,6 +243,6 @@
     </form>
     <div class="admin-users" id="admin-users"></div>
   </dialog>
-  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260812-1" defer></script>
+  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260812-2" defer></script>
 </body>
 </html>
