@@ -1,0 +1,790 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import av
+import execution
+import folder_paths
+import nodes
+from aiohttp import web
+
+
+COOKIE_NAME = "h3_easy_session"
+SESSION_SECONDS = 12 * 60 * 60
+PASSWORD_ITERATIONS = 310_000
+AUTH_ROOT = Path(os.environ.get("H3_AUTH_DIRECTORY", r"F:\ai\video\comfyui\secrets"))
+DB_PATH = AUTH_ROOT / "h3_easy_auth.sqlite3"
+INITIAL_ADMIN_PASSWORD_PATH = AUTH_ROOT / "h3_easy_admin_initial_password.txt"
+ALLOWED_NODE_TYPES = {
+    "UNETLoader",
+    "CLIPLoader",
+    "VAELoader",
+    "LoadImage",
+    "H3EasyReferenceMedia",
+    "H3OpenAICompatiblePromptOptimizer",
+    "H3EasyReferenceToVideo",
+    "MiniMaxH3ImageToVideo",
+    "RandomNoise",
+    "BasicGuider",
+    "KSamplerSelect",
+    "BasicScheduler",
+    "SamplerCustomAdvanced",
+    "VAEDecode",
+    "VAEDecodeAudio",
+    "CreateVideo",
+    "SaveVideo",
+}
+ALLOWED_MODELS = {
+    "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "minimax_h3_video_vae_fp16.safetensors",
+    "minimax_h3_audio_vae_fp32.safetensors",
+}
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
+PUBLIC_PATHS = {"/h3_easy/app", "/h3_easy/app/", "/h3_easy/api/session", "/h3_easy/api/login"}
+PUBLIC_PREFIXES = ("/extensions/ComfyUI-H3-Easy/app/",)
+_db_lock = threading.RLock()
+_login_attempts: dict[str, list[float]] = {}
+_registered = False
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _connect() -> sqlite3.Connection:
+    connection = sqlite3.connect(DB_PATH, timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+    return connection
+
+
+def _password_hash(password: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+
+
+def _new_password() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
+    return "".join(secrets.choice(alphabet) for _ in range(20))
+
+
+def _initialize_database() -> None:
+    AUTH_ROOT.mkdir(parents=True, exist_ok=True)
+    with _db_lock, _connect() as connection:
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                display_name TEXT NOT NULL,
+                password_hash BLOB NOT NULL,
+                password_salt BLOB NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('admin', 'user')),
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                csrf_token TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS media (
+                stored_name TEXT PRIMARY KEY,
+                owner_user_id INTEGER NOT NULL REFERENCES users(id),
+                original_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                prompt_id TEXT PRIMARY KEY,
+                owner_user_id INTEGER NOT NULL REFERENCES users(id),
+                created_at INTEGER NOT NULL,
+                job_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_json TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS jobs_owner_created_idx ON jobs(owner_user_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions(expires_at);
+            """
+        )
+        admin = connection.execute("SELECT id FROM users WHERE role = 'admin' LIMIT 1").fetchone()
+        if admin is None:
+            password = os.environ.get("H3_ADMIN_INITIAL_PASSWORD", "").strip() or _new_password()
+            salt = secrets.token_bytes(16)
+            connection.execute(
+                "INSERT INTO users(username, display_name, password_hash, password_salt, role, active, created_at) VALUES(?,?,?,?,?,?,?)",
+                ("admin", "管理员", _password_hash(password, salt), salt, "admin", 1, _now_ms()),
+            )
+            INITIAL_ADMIN_PASSWORD_PATH.write_text(
+                "H3 创作台初始管理员\nusername=admin\npassword=" + password + "\n",
+                encoding="utf-8",
+            )
+
+
+def _public_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "username": str(row["username"]),
+        "display_name": str(row["display_name"]),
+        "role": str(row["role"]),
+        "active": bool(row["active"]),
+    }
+
+
+def _admin_user() -> dict[str, Any]:
+    with _db_lock, _connect() as connection:
+        row = connection.execute("SELECT * FROM users WHERE role = 'admin' AND active = 1 ORDER BY id LIMIT 1").fetchone()
+    if row is None:
+        raise RuntimeError("H3 管理员账号不存在")
+    return {**_public_user(row), "csrf_token": "loopback", "loopback": True}
+
+
+def _is_loopback(request: web.Request) -> bool:
+    remote = (request.remote or "").split("%", 1)[0]
+    host = request.headers.get("Host", "").strip().lower()
+    if host.startswith("["):
+        hostname = host[1:].split("]", 1)[0]
+    else:
+        hostname = host.rsplit(":", 1)[0] if ":" in host else host
+    return remote in {"127.0.0.1", "::1"} and hostname in {"127.0.0.1", "::1", "localhost"}
+
+
+def _session_user(request: web.Request) -> dict[str, Any] | None:
+    token = request.cookies.get(COOKIE_NAME, "")
+    if not token:
+        return None
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = _now_ms()
+    with _db_lock, _connect() as connection:
+        row = connection.execute(
+            """
+            SELECT u.*, s.csrf_token, s.expires_at
+            FROM sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1
+            """,
+            (token_hash, now),
+        ).fetchone()
+        if row is None:
+            return None
+        connection.execute("UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now, token_hash))
+    return {**_public_user(row), "csrf_token": row["csrf_token"], "loopback": False, "token_hash": token_hash}
+
+
+def _request_user(request: web.Request) -> dict[str, Any]:
+    user = request.get("h3_user")
+    if not user:
+        raise web.HTTPUnauthorized(text="请先登录 H3 创作台")
+    return user
+
+
+def _require_csrf(request: web.Request, user: dict[str, Any]) -> None:
+    if user.get("loopback"):
+        return
+    provided = request.headers.get("X-H3-CSRF", "")
+    if not provided or not hmac.compare_digest(provided, str(user.get("csrf_token", ""))):
+        raise web.HTTPForbidden(text="请求校验失败，请刷新页面后重试")
+
+
+def _require_admin(request: web.Request) -> dict[str, Any]:
+    user = _request_user(request)
+    if user["role"] != "admin":
+        raise web.HTTPForbidden(text="仅管理员可以执行此操作")
+    return user
+
+
+@web.middleware
+async def h3_privacy_middleware(request: web.Request, handler):
+    path = request.path
+    if _is_loopback(request):
+        request["h3_user"] = _admin_user()
+        return await handler(request)
+
+    user = _session_user(request)
+    if user:
+        request["h3_user"] = user
+
+    if path in PUBLIC_PATHS or any(path.startswith(prefix) for prefix in PUBLIC_PREFIXES):
+        return await handler(request)
+    if path.startswith("/h3_easy/api/"):
+        if not user:
+            return web.json_response({"error": "请先登录"}, status=401)
+        return await handler(request)
+    if user and user["role"] == "admin":
+        return await handler(request)
+    if path.startswith("/api/h3_easy/api/"):
+        return web.json_response({"error": "请使用 H3 创作台"}, status=403)
+    return web.Response(
+        status=403,
+        text="此 ComfyUI 服务已启用 H3 隐私模式。普通用户请访问 /h3_easy/app；完整节点界面仅管理员可用。",
+        content_type="text/plain",
+        charset="utf-8",
+    )
+
+
+def _set_session_cookie(response: web.StreamResponse, token: str) -> None:
+    response.set_cookie(
+        COOKIE_NAME,
+        token,
+        max_age=SESSION_SECONDS,
+        httponly=True,
+        secure=False,
+        samesite="Strict",
+        path="/",
+    )
+
+
+def _rate_limit_login(request: web.Request) -> None:
+    key = request.remote or "unknown"
+    now = time.time()
+    recent = [stamp for stamp in _login_attempts.get(key, []) if now - stamp < 600]
+    if len(recent) >= 10:
+        raise web.HTTPTooManyRequests(text="登录尝试过多，请十分钟后再试")
+    recent.append(now)
+    _login_attempts[key] = recent
+
+
+def _authenticate(username: str, password: str) -> dict[str, Any] | None:
+    with _db_lock, _connect() as connection:
+        row = connection.execute("SELECT * FROM users WHERE username = ? AND active = 1", (username,)).fetchone()
+    if row is None:
+        _password_hash(password, b"\0" * 16)
+        return None
+    candidate = _password_hash(password, bytes(row["password_salt"]))
+    if not hmac.compare_digest(candidate, bytes(row["password_hash"])):
+        return None
+    return _public_user(row)
+
+
+def _create_session(user_id: int) -> tuple[str, str]:
+    token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(24)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = _now_ms()
+    with _db_lock, _connect() as connection:
+        connection.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        connection.execute(
+            "INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, expires_at, last_seen) VALUES(?,?,?,?,?,?)",
+            (token_hash, user_id, csrf, now, now + SESSION_SECONDS * 1000, now),
+        )
+    return token, csrf
+
+
+def _validate_password(password: str) -> None:
+    if len(password) < 10 or len(password) > 200:
+        raise ValueError("密码长度需为 10–200 个字符")
+
+
+def _create_user(username: str, display_name: str, password: str, role: str = "user") -> dict[str, Any]:
+    username = username.strip()
+    display_name = display_name.strip() or username
+    if not USERNAME_PATTERN.fullmatch(username):
+        raise ValueError("用户名需为 3–32 位字母、数字、点、下划线或连字符")
+    if len(display_name) > 50:
+        raise ValueError("显示名称最多 50 个字符")
+    _validate_password(password)
+    if role not in {"admin", "user"}:
+        raise ValueError("角色无效")
+    salt = secrets.token_bytes(16)
+    with _db_lock, _connect() as connection:
+        try:
+            cursor = connection.execute(
+                "INSERT INTO users(username, display_name, password_hash, password_salt, role, active, created_at) VALUES(?,?,?,?,?,?,?)",
+                (username, display_name, _password_hash(password, salt), salt, role, 1, _now_ms()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("用户名已存在") from exc
+        row = connection.execute("SELECT * FROM users WHERE id = ?", (cursor.lastrowid,)).fetchone()
+    return _public_user(row)
+
+
+def _reset_password(user_id: int, password: str) -> None:
+    _validate_password(password)
+    salt = secrets.token_bytes(16)
+    with _db_lock, _connect() as connection:
+        cursor = connection.execute(
+            "UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?",
+            (_password_hash(password, salt), salt, user_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("用户不存在")
+        connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def _safe_media_path(name: str, output: bool = False) -> Path:
+    root = Path(folder_paths.get_output_directory() if output else folder_paths.get_input_directory()).resolve()
+    candidate = (root / str(name).replace("\\", "/").lstrip("/")).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise web.HTTPForbidden(text="文件路径无效") from exc
+    if not candidate.is_file():
+        raise web.HTTPNotFound(text="文件不存在")
+    return candidate
+
+
+def _kind_from_filename(filename: str) -> str | None:
+    suffix = Path(filename).suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}:
+        return "image"
+    if suffix in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        return "video"
+    if suffix in {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"}:
+        return "audio"
+    return None
+
+
+def _media_metadata(path: Path, kind: str) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"kind": kind}
+    if kind not in {"video", "audio"}:
+        return metadata
+    with av.open(str(path), mode="r") as container:
+        if container.duration is not None:
+            metadata["duration"] = round(float(container.duration / av.time_base), 3)
+        if kind == "video":
+            video_stream = next(iter(container.streams.video), None)
+            if video_stream is not None:
+                metadata["width"] = int(video_stream.width)
+                metadata["height"] = int(video_stream.height)
+            metadata["has_audio"] = any(stream.codec_context is not None for stream in container.streams.audio)
+    return metadata
+
+
+def _record_media(stored_name: str, owner_id: int, original_name: str, kind: str) -> None:
+    with _db_lock, _connect() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO media(stored_name, owner_user_id, original_name, kind, created_at) VALUES(?,?,?,?,?)",
+            (stored_name, owner_id, original_name, kind, _now_ms()),
+        )
+
+
+def _media_owned(name: str, user: dict[str, Any]) -> bool:
+    with _db_lock, _connect() as connection:
+        row = connection.execute("SELECT owner_user_id FROM media WHERE stored_name = ?", (name,)).fetchone()
+    return row is not None and (user["role"] == "admin" or int(row["owner_user_id"]) == int(user["id"]))
+
+
+def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], user: dict[str, Any]) -> None:
+    if not isinstance(workflow, dict) or not 12 <= len(workflow) <= 22:
+        raise ValueError("工作流结构无效")
+    if any(not isinstance(node, dict) for node in workflow.values()):
+        raise ValueError("工作流节点格式无效")
+    classes = [str(node.get("class_type", "")) for node in workflow.values()]
+    if not classes or any(value not in ALLOWED_NODE_TYPES for value in classes):
+        raise ValueError("工作流包含 H3 创作台不允许的节点")
+    if classes.count("SaveVideo") != 1 or classes.count("H3OpenAICompatiblePromptOptimizer") != 1:
+        raise ValueError("工作流缺少唯一的 Prompt 优化或视频保存节点")
+
+    for node in workflow.values():
+        inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+        for key in ("unet_name", "clip_name", "vae_name"):
+            value = inputs.get(key)
+            if value is not None and value not in ALLOWED_MODELS:
+                raise ValueError("工作流模型不在允许列表中")
+        if node.get("class_type") == "SaveVideo" and not str(inputs.get("filename_prefix", "")).startswith("video/H3_Studio_"):
+            raise ValueError("输出路径无效")
+
+    media_names: set[str] = set()
+    for item in meta.get("attachments", []) or []:
+        if isinstance(item, dict) and item.get("name"):
+            media_names.add(str(item["name"]))
+    frames = meta.get("frames") or {}
+    for item in (frames.get("first"), frames.get("last")):
+        if isinstance(item, dict) and item.get("name"):
+            media_names.add(str(item["name"]))
+    for node in workflow.values():
+        if node.get("class_type") == "LoadImage":
+            media_names.add(str(node.get("inputs", {}).get("image", "")))
+        if node.get("class_type") == "H3EasyReferenceMedia":
+            try:
+                items = json.loads(node.get("inputs", {}).get("files_json", "[]"))
+            except json.JSONDecodeError as exc:
+                raise ValueError("参考素材列表无效") from exc
+            media_names.update(str(item.get("name", "")) for item in items if isinstance(item, dict))
+    if not media_names or any(not name or not _media_owned(name, user) for name in media_names):
+        raise ValueError("任务引用了不属于当前用户的素材")
+
+
+def _job_owner(prompt_id: str) -> int | None:
+    with _db_lock, _connect() as connection:
+        row = connection.execute("SELECT owner_user_id FROM jobs WHERE prompt_id = ?", (prompt_id,)).fetchone()
+    return int(row["owner_user_id"]) if row else None
+
+
+def _can_access_job(prompt_id: str, user: dict[str, Any]) -> bool:
+    owner = _job_owner(prompt_id)
+    return owner is not None and (user["role"] == "admin" or owner == int(user["id"]))
+
+
+def _history_error(entry: dict[str, Any]) -> str:
+    for message in (entry.get("status") or {}).get("messages", []) or []:
+        value = message.get("value") if isinstance(message, dict) else message
+        if isinstance(value, list) and value and value[0] == "execution_error":
+            details = value[1] if len(value) > 1 and isinstance(value[1], dict) else {}
+            return str(details.get("exception_message") or details.get("exception_type") or "任务执行失败")
+        if isinstance(value, list) and value and value[0] == "execution_interrupted":
+            return "任务已取消"
+    return ""
+
+
+def _history_result(entry: dict[str, Any]) -> dict[str, Any]:
+    outputs = entry.get("outputs") or {}
+    output = ((outputs.get("16") or {}).get("images") or [None])[0]
+    optimized = ((outputs.get("6") or {}).get("text") or [None])[0]
+    return {"output": output, "optimizedPrompt": optimized, "error": _history_error(entry)}
+
+
+def _insert_job(prompt_id: str, owner_id: int, meta: dict[str, Any], status: str = "pending") -> None:
+    now = _now_ms()
+    with _db_lock, _connect() as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO jobs(prompt_id, owner_user_id, created_at, job_json, status, result_json, updated_at) VALUES(?,?,?,?,?,?,?)",
+            (prompt_id, owner_id, int(meta.get("created_at") or now), json.dumps(meta, ensure_ascii=False), status, None, now),
+        )
+
+
+def _import_legacy_jobs(server, admin_id: int) -> None:
+    rows = list(server.prompt_queue.get_current_queue_volatile()[0]) + list(server.prompt_queue.get_current_queue_volatile()[1])
+    for prompt_id, entry in server.prompt_queue.get_history().items():
+        prompt = entry.get("prompt") or []
+        extra = prompt[3] if len(prompt) > 3 and isinstance(prompt[3], dict) else {}
+        rows.append((0, prompt_id, {}, extra))
+    for row in rows:
+        if len(row) < 4:
+            continue
+        meta = (row[3] or {}).get("h3_easy_app")
+        if isinstance(meta, dict) and meta.get("kind") == "h3_easy_studio":
+            _insert_job(str(row[1]), admin_id, meta)
+
+
+def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
+    if user["role"] == "admin":
+        _import_legacy_jobs(server, int(user["id"]))
+    with _db_lock, _connect() as connection:
+        if user["role"] == "admin":
+            rows = connection.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100").fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM jobs WHERE owner_user_id = ? ORDER BY created_at DESC LIMIT 100", (user["id"],)
+            ).fetchall()
+
+    running_rows, pending_rows = server.prompt_queue.get_current_queue_volatile()
+    running = {str(row[1]): row for row in running_rows}
+    pending = {str(row[1]): (index + 1, row) for index, row in enumerate(pending_rows)}
+    history = server.prompt_queue.get_history()
+    jobs: list[dict[str, Any]] = []
+    for row in rows:
+        prompt_id = str(row["prompt_id"])
+        meta = json.loads(row["job_json"])
+        saved_result = json.loads(row["result_json"]) if row["result_json"] else {}
+        status = str(row["status"])
+        stage = "等待运行"
+        progress = 0
+        result = saved_result
+        if prompt_id in running:
+            status, stage, progress = "running", "正在生成", 5
+        elif prompt_id in pending:
+            position = pending[prompt_id][0]
+            status, stage, progress = "pending", f"排队第 {position} 位", 0
+        elif prompt_id in history:
+            result = _history_result(history[prompt_id])
+            status = "failed" if result.get("error") else "completed"
+            stage = "执行失败" if status == "failed" else "生成完成"
+            progress = 100 if status == "completed" else 0
+        elif status in {"pending", "running"}:
+            status, stage = "failed", "任务已中断"
+            result = {**result, "error": "服务重启时任务未完成"}
+
+        if status != row["status"] or result != saved_result:
+            with _db_lock, _connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET status = ?, result_json = ?, updated_at = ? WHERE prompt_id = ?",
+                    (status, json.dumps(result, ensure_ascii=False), _now_ms(), prompt_id),
+                )
+        jobs.append(
+            {
+                "id": prompt_id,
+                "createdAt": int(row["created_at"]),
+                "owner": {"id": int(row["owner_user_id"])},
+                "status": status,
+                "stage": stage,
+                "progress": progress,
+                **meta,
+                **result,
+            }
+        )
+
+    if user["role"] == "admin":
+        with _db_lock, _connect() as connection:
+            names = {
+                int(row["id"]): {"username": row["username"], "display_name": row["display_name"]}
+                for row in connection.execute("SELECT id, username, display_name FROM users")
+            }
+        for job in jobs:
+            job["owner"].update(names.get(job["owner"]["id"], {}))
+    active_ids = set(running) | set(pending)
+    visible_ids = {job["id"] for job in jobs}
+    return {"jobs": jobs, "queue_remaining": len(active_ids & visible_ids)}
+
+
+def _output_for_job(server, prompt_id: str) -> dict[str, Any] | None:
+    with _db_lock, _connect() as connection:
+        row = connection.execute("SELECT result_json FROM jobs WHERE prompt_id = ?", (prompt_id,)).fetchone()
+    if row and row["result_json"]:
+        output = json.loads(row["result_json"]).get("output")
+        if output:
+            return output
+    entry = server.prompt_queue.get_history(prompt_id=prompt_id).get(prompt_id)
+    return _history_result(entry).get("output") if entry else None
+
+
+def register_h3_auth(server) -> None:
+    global _registered
+    if _registered:
+        return
+    _registered = True
+    _initialize_database()
+    server.app.middlewares.insert(0, h3_privacy_middleware)
+    routes = server.routes
+
+    @routes.get("/h3_easy/api/session")
+    async def session_info(request):
+        user = request.get("h3_user")
+        if not user:
+            return web.json_response({"authenticated": False})
+        public = {k: user[k] for k in ("id", "username", "display_name", "role")}
+        public["loopback"] = bool(user.get("loopback"))
+        return web.json_response({"authenticated": True, "user": public, "csrf_token": user["csrf_token"]})
+
+    @routes.post("/h3_easy/api/login")
+    async def login(request):
+        _rate_limit_login(request)
+        data = await request.json()
+        user = await asyncio.to_thread(_authenticate, str(data.get("username", "")).strip(), str(data.get("password", "")))
+        if not user:
+            return web.json_response({"error": "用户名或密码错误"}, status=401)
+        _login_attempts.pop(request.remote or "unknown", None)
+        token, csrf = _create_session(int(user["id"]))
+        response = web.json_response({"authenticated": True, "user": user, "csrf_token": csrf})
+        _set_session_cookie(response, token)
+        return response
+
+    @routes.post("/h3_easy/api/logout")
+    async def logout(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        if user.get("token_hash"):
+            with _db_lock, _connect() as connection:
+                connection.execute("DELETE FROM sessions WHERE token_hash = ?", (user["token_hash"],))
+        response = web.json_response({"ok": True})
+        response.del_cookie(COOKIE_NAME, path="/")
+        return response
+
+    @routes.post("/h3_easy/api/upload")
+    async def upload(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        post = await request.post()
+        item = post.get("file")
+        if item is None or not getattr(item, "filename", None):
+            return web.json_response({"error": "缺少上传文件"}, status=400)
+        original_name = Path(item.filename).name
+        kind = _kind_from_filename(original_name)
+        if kind is None:
+            return web.json_response({"error": f"不支持的文件类型: {original_name}"}, status=400)
+        suffix = Path(original_name).suffix.lower()
+        stem = re.sub(r"[^0-9A-Za-z._-]+", "_", Path(original_name).stem).strip("._") or "reference"
+        filename = f"{uuid.uuid4().hex[:12]}_{stem[:80]}{suffix}"
+        subfolder = Path("h3_easy") / f"user_{user['id']}" / kind
+        target = (Path(folder_paths.get_input_directory()) / subfolder / filename).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as destination:
+            shutil.copyfileobj(item.file, destination, length=1024 * 1024)
+        try:
+            metadata = _media_metadata(target, kind)
+        except av.error.FFmpegError as exc:
+            target.unlink(missing_ok=True)
+            return web.json_response({"error": f"媒体文件无法解析: {exc}"}, status=400)
+        stored_name = (subfolder / filename).as_posix()
+        _record_media(stored_name, int(user["id"]), original_name, kind)
+        return web.json_response({"name": stored_name, "original_name": original_name, "size": target.stat().st_size, **metadata})
+
+    @routes.get("/h3_easy/api/media")
+    async def media(request):
+        user = _request_user(request)
+        name = request.rel_url.query.get("name", "")
+        if not _media_owned(name, user):
+            raise web.HTTPForbidden(text="无权访问这个素材")
+        path = _safe_media_path(name)
+        return web.FileResponse(path, headers={"Cache-Control": "private, no-store", "Content-Type": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
+
+    @routes.post("/h3_easy/api/prompt")
+    async def prompt(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        data = await request.json()
+        workflow = data.get("prompt")
+        meta = ((data.get("extra_data") or {}).get("h3_easy_app") or {})
+        if not isinstance(meta, dict) or meta.get("kind") != "h3_easy_studio":
+            return web.json_response({"error": "缺少 H3 任务信息"}, status=400)
+        try:
+            _validate_workflow_access(workflow, meta, user)
+            prompt_id = str(uuid.UUID(str(data.get("prompt_id") or uuid.uuid4())))
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        meta = {**meta, "owner_user_id": user["id"], "owner_username": user["username"]}
+        extra_data = {"h3_easy_app": meta, "create_time": _now_ms()}
+        server.node_replace_manager.apply_replacements(workflow)
+        valid = await execution.validate_prompt(prompt_id, workflow, None)
+        if not valid[0]:
+            return web.json_response({"error": valid[1], "node_errors": valid[3]}, status=400)
+        number = server.number
+        server.number += 1
+        _insert_job(prompt_id, int(user["id"]), meta)
+        server.prompt_queue.put((number, prompt_id, workflow, extra_data, valid[2], {}))
+        return web.json_response({"prompt_id": prompt_id, "number": number, "node_errors": valid[3]})
+
+    @routes.get("/h3_easy/api/queue")
+    async def queue(request):
+        user = _request_user(request)
+        data = _list_jobs(server, user)
+        return web.json_response(
+            {
+                "queue_remaining": data["queue_remaining"],
+                "running": [job["id"] for job in data["jobs"] if job["status"] == "running"],
+                "pending": [job["id"] for job in data["jobs"] if job["status"] == "pending"],
+            }
+        )
+
+    @routes.get("/h3_easy/api/history")
+    async def history(request):
+        user = _request_user(request)
+        data = _list_jobs(server, user)
+        return web.json_response(
+            {job["id"]: job for job in data["jobs"] if job["status"] in {"completed", "failed"}}
+        )
+
+    @routes.get("/h3_easy/api/history/{prompt_id}")
+    async def history_item(request):
+        user = _request_user(request)
+        prompt_id = request.match_info["prompt_id"]
+        if not _can_access_job(prompt_id, user):
+            raise web.HTTPForbidden(text="无权访问这个任务")
+        data = _list_jobs(server, user)
+        job = next((item for item in data["jobs"] if item["id"] == prompt_id), None)
+        return web.json_response({prompt_id: job} if job else {})
+
+    @routes.get("/h3_easy/api/jobs")
+    async def jobs(request):
+        user = _request_user(request)
+        return web.json_response(_list_jobs(server, user))
+
+    @routes.post("/h3_easy/api/jobs/{prompt_id}/cancel")
+    async def cancel_job(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        prompt_id = request.match_info["prompt_id"]
+        if not _can_access_job(prompt_id, user):
+            raise web.HTTPForbidden(text="无权取消这个任务")
+        running, pending = server.prompt_queue.get_current_queue()
+        if any(str(row[1]) == prompt_id for row in running):
+            nodes.interrupt_processing()
+        else:
+            server.prompt_queue.delete_queue_item(lambda row: str(row[1]) == prompt_id)
+            with _db_lock, _connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET status = 'failed', result_json = ?, updated_at = ? WHERE prompt_id = ?",
+                    (json.dumps({"error": "任务已取消"}, ensure_ascii=False), _now_ms(), prompt_id),
+                )
+        return web.json_response({"ok": True})
+
+    @routes.get("/h3_easy/api/output/{prompt_id}")
+    async def output(request):
+        user = _request_user(request)
+        prompt_id = request.match_info["prompt_id"]
+        if not _can_access_job(prompt_id, user):
+            raise web.HTTPForbidden(text="无权访问这个视频")
+        info = _output_for_job(server, prompt_id)
+        if not info:
+            raise web.HTTPNotFound(text="视频尚未生成")
+        relative = Path(str(info.get("subfolder", ""))) / str(info.get("filename", ""))
+        path = _safe_media_path(relative.as_posix(), output=True)
+        disposition = "attachment" if request.rel_url.query.get("download") == "1" else "inline"
+        headers = {
+            "Cache-Control": "private, no-store",
+            "Content-Type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            "Content-Disposition": f'{disposition}; filename="{path.name}"',
+        }
+        return web.FileResponse(path, headers=headers)
+
+    @routes.get("/h3_easy/api/admin/users")
+    async def users(request):
+        _require_admin(request)
+        with _db_lock, _connect() as connection:
+            rows = connection.execute("SELECT * FROM users ORDER BY role, username COLLATE NOCASE").fetchall()
+        return web.json_response({"users": [_public_user(row) for row in rows]})
+
+    @routes.post("/h3_easy/api/admin/users")
+    async def create_user(request):
+        admin = _require_admin(request)
+        _require_csrf(request, admin)
+        data = await request.json()
+        try:
+            user = await asyncio.to_thread(
+                _create_user,
+                str(data.get("username", "")),
+                str(data.get("display_name", "")),
+                str(data.get("password", "")),
+                str(data.get("role", "user")),
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"user": user})
+
+    @routes.post("/h3_easy/api/admin/users/{user_id}/reset-password")
+    async def reset_password(request):
+        admin = _require_admin(request)
+        _require_csrf(request, admin)
+        data = await request.json()
+        try:
+            await asyncio.to_thread(_reset_password, int(request.match_info["user_id"]), str(data.get("password", "")))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"ok": True})
+
+    @routes.post("/h3_easy/api/admin/users/{user_id}/active")
+    async def set_user_active(request):
+        admin = _require_admin(request)
+        _require_csrf(request, admin)
+        user_id = int(request.match_info["user_id"])
+        data = await request.json()
+        active = bool(data.get("active"))
+        if user_id == int(admin["id"]) and not active:
+            return web.json_response({"error": "不能停用当前管理员账号"}, status=400)
+        with _db_lock, _connect() as connection:
+            cursor = connection.execute("UPDATE users SET active = ? WHERE id = ?", (1 if active else 0, user_id))
+            if cursor.rowcount != 1:
+                return web.json_response({"error": "用户不存在"}, status=404)
+            if not active:
+                connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        return web.json_response({"ok": True})

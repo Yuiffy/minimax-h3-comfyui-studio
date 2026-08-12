@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0d12">
+  <title>H3 创作台</title>
+  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260812-1">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/h3_easy/app" aria-label="H3 创作台首页">
+      <span class="brand-mark">H3</span>
+      <span>
+        <strong>H3 创作台</strong>
+        <small>多模态视频生成队列</small>
+      </span>
+    </a>
+    <div class="topbar-actions">
+      <span class="connection-pill" id="connection-pill"><i></i><span>正在连接</span></span>
+      <span class="queue-pill" id="queue-pill">队列 0</span>
+      <button class="ghost-link" id="admin-users-button" type="button" hidden>用户管理</button>
+      <a class="ghost-link" id="comfy-link" href="/" target="_blank" rel="noopener" hidden>节点工作流 ↗</a>
+      <span class="account-pill" id="account-pill" hidden></span>
+      <button class="ghost-link" id="logout-button" type="button" hidden>退出</button>
+    </div>
+  </header>
+
+  <main class="studio-shell">
+    <section class="composer-panel" aria-labelledby="composer-title">
+      <div class="section-heading">
+        <div>
+          <span class="eyebrow">CREATE</span>
+          <h1 id="composer-title">描述你想生成的视频</h1>
+          <p id="composer-description">像聊天一样输入需求，添加图片、视频或音频，然后连续提交多个任务。</p>
+        </div>
+      </div>
+
+      <div class="mode-selector" id="mode-selector" role="tablist" aria-label="生成方式">
+        <button class="active" type="button" role="tab" aria-selected="true" data-mode="reference">
+          <span>参考素材</span><small>多图 / 视频 / 音频</small>
+        </button>
+        <button type="button" role="tab" aria-selected="false" data-mode="first_last">
+          <span>首尾帧</span><small>首帧必选 · 尾帧可选</small>
+        </button>
+      </div>
+
+      <div class="attachment-dropzone" id="attachment-dropzone" data-mode-panel="reference">
+        <input id="file-input" type="file" multiple hidden
+          accept="image/*,video/*,audio/*,.mkv,.m4v,.flac,.wav,.mp3,.m4a,.aac,.ogg,.opus">
+        <div class="dropzone-copy" id="dropzone-copy">
+          <span class="dropzone-icon">＋</span>
+          <div>
+            <strong>添加参考素材</strong>
+            <span>点击、拖入或直接粘贴文件</span>
+          </div>
+          <button class="secondary-button" id="choose-files" type="button">选择文件</button>
+        </div>
+        <div class="attachment-grid" id="attachment-grid" aria-live="polite"></div>
+        <div class="attachment-footer">
+          <span id="attachment-count">0 / 12 个素材</span>
+          <span>最多 9 图 · 3 视频 · 3 音频</span>
+        </div>
+      </div>
+
+      <section class="frame-panel" id="frame-panel" data-mode-panel="first_last" hidden>
+        <input id="first-frame-input" type="file" hidden accept="image/*,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff">
+        <input id="last-frame-input" type="file" hidden accept="image/*,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff">
+        <div class="frame-grid">
+          <article class="frame-slot" data-frame-slot="first">
+            <span class="frame-badge">首帧 · 必选</span>
+            <div class="frame-content" data-frame-content="first"></div>
+            <div class="frame-actions">
+              <button class="secondary-button" type="button" data-frame-choose="first">选择首帧</button>
+              <button class="frame-remove" type="button" data-frame-remove="first" hidden>移除</button>
+            </div>
+          </article>
+          <article class="frame-slot" data-frame-slot="last">
+            <span class="frame-badge optional">尾帧 · 可选</span>
+            <div class="frame-content" data-frame-content="last"></div>
+            <div class="frame-actions">
+              <button class="secondary-button" type="button" data-frame-choose="last">选择尾帧</button>
+              <button class="frame-remove" type="button" data-frame-remove="last" hidden>移除</button>
+            </div>
+          </article>
+        </div>
+        <div class="frame-footer">
+          <span>点击选择，也可把图片拖到对应位置</span>
+          <span>只给首帧 = 单图生视频 · 首尾都给 = 关键帧衔接</span>
+        </div>
+      </section>
+
+      <div class="prompt-box">
+        <label for="prompt-input">视频需求</label>
+        <textarea id="prompt-input" rows="8" placeholder="例如：让第一张图中的角色在雨夜街头缓慢回头，参考第一个视频的运镜。镜头从中景平稳推进到近景，保留角色身份，生成雨声和远处车流声。"></textarea>
+        <div class="prompt-help">
+          <span id="prompt-help-text">可以写“第一张图”，也可以点击素材上的 <code>&lt;Picture 1&gt;</code></span>
+          <span id="prompt-count">0 字</span>
+        </div>
+      </div>
+
+      <div class="preset-row" aria-label="快速提示词">
+        <button type="button" data-prompt-preset="保持第一张图中的角色身份，让角色看向镜头并自然挥一次手。镜头稳定缓慢推进，生成自然环境声和动作音。">角色挥手</button>
+        <button type="button" data-prompt-preset="参考第一个视频的镜头运动和节奏，但使用第一张图中的角色与场景。保持身份、材质和光线连续。">参考运镜</button>
+        <button type="button" data-prompt-preset="让第一张图作为开场构图，角色缓慢醒来并观察周围。画面电影感，动作克制，生成同步环境声。">电影感开场</button>
+      </div>
+
+      <details class="advanced-panel">
+        <summary>生成设置 <span>默认设置已适合快速测试</span></summary>
+        <div class="settings-grid">
+          <label>
+            <span>画面比例</span>
+            <select id="aspect-input">
+              <option value="16:9" selected>16:9 横屏 · 608×352</option>
+              <option value="9:16">9:16 竖屏 · 352×608</option>
+              <option value="1:1">1:1 方形 · 480×480</option>
+              <option value="4:3">4:3 横屏 · 512×384</option>
+              <option value="3:4">3:4 竖屏 · 384×512</option>
+            </select>
+          </label>
+          <label>
+            <span>时长</span>
+            <select id="duration-input">
+              <option value="2" selected>2 秒 · 快速</option>
+              <option value="4">4 秒</option>
+              <option value="6">6 秒</option>
+              <option value="8">8 秒</option>
+              <option value="10">10 秒</option>
+            </select>
+          </label>
+          <label>
+            <span>采样步数</span>
+            <select id="steps-input">
+              <option value="4">4 步 · 草稿</option>
+              <option value="8" selected>8 步 · 推荐</option>
+              <option value="12">12 步 · 精细</option>
+            </select>
+          </label>
+          <label>
+            <span>Prompt 模型</span>
+            <input id="model-input" value="gpt-5.6-luna" autocomplete="off">
+          </label>
+          <label>
+            <span>思考强度</span>
+            <select id="reasoning-input">
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh" selected>xhigh</option>
+            </select>
+          </label>
+          <label>
+            <span>随机种子</span>
+            <div class="seed-control">
+              <input id="seed-input" type="number" min="0" max="2147483647" value="1785744058">
+              <button type="button" id="random-seed" title="生成随机种子">随机</button>
+            </div>
+          </label>
+        </div>
+      </details>
+
+      <div class="submit-row">
+        <div>
+          <strong>可以连续提交</strong>
+          <span>任务将进入 ComfyUI 队列依次运行</span>
+        </div>
+        <button class="primary-button" id="submit-job" type="button">
+          <span>加入生成队列</span><b>↗</b>
+        </button>
+      </div>
+    </section>
+
+    <section class="jobs-panel" aria-labelledby="jobs-title">
+      <div class="jobs-header">
+        <div>
+          <span class="eyebrow">TASKS</span>
+          <h2 id="jobs-title">生成任务</h2>
+        </div>
+        <div class="filter-tabs" id="filter-tabs" role="tablist" aria-label="任务筛选">
+          <button class="active" type="button" data-filter="all">全部</button>
+          <button type="button" data-filter="active">进行中</button>
+          <button type="button" data-filter="completed">已完成</button>
+        </div>
+      </div>
+      <div class="jobs-summary" id="jobs-summary">
+        <span><i class="running-dot"></i><b id="running-count">0</b> 运行中</span>
+        <span><i class="pending-dot"></i><b id="pending-count">0</b> 排队中</span>
+        <button type="button" id="refresh-jobs">刷新</button>
+      </div>
+      <div class="jobs-list" id="jobs-list"></div>
+      <div class="empty-state" id="empty-state">
+        <span class="empty-orbit"><i></i></span>
+        <h3>还没有生成任务</h3>
+        <p>在左侧写下需求，添加参考素材或选择首帧。提交后可以立即继续创建下一个任务。</p>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <section class="login-screen" id="login-screen" aria-labelledby="login-title" hidden>
+    <form class="login-card" id="login-form">
+      <span class="brand-mark">H3</span>
+      <div>
+        <span class="eyebrow">PRIVATE STUDIO</span>
+        <h2 id="login-title">登录 H3 创作台</h2>
+        <p>登录后只能查看自己的素材、任务和视频；管理员可以查看全部内容。</p>
+      </div>
+      <label><span>用户名</span><input id="login-username" autocomplete="username" required autofocus></label>
+      <label><span>密码</span><input id="login-password" type="password" autocomplete="current-password" required></label>
+      <div class="login-error" id="login-error" role="alert"></div>
+      <button class="primary-button" id="login-submit" type="submit"><span>登录</span><b>→</b></button>
+    </form>
+  </section>
+
+  <dialog class="admin-dialog" id="admin-dialog">
+    <div class="admin-heading">
+      <div><span class="eyebrow">ADMIN</span><h2>用户管理</h2></div>
+      <button type="button" id="admin-close" aria-label="关闭">×</button>
+    </div>
+    <form class="admin-create" id="admin-create-form">
+      <label><span>用户名</span><input id="new-username" required placeholder="例如 zhangsan"></label>
+      <label><span>显示名称</span><input id="new-display-name" required placeholder="例如 张三"></label>
+      <label><span>初始密码</span><input id="new-password" type="password" minlength="10" required></label>
+      <label><span>角色</span><select id="new-role"><option value="user">普通用户</option><option value="admin">管理员</option></select></label>
+      <button class="primary-button" type="submit"><span>创建账号</span><b>＋</b></button>
+    </form>
+    <div class="admin-users" id="admin-users"></div>
+  </dialog>
+  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260812-1" defer></script>
+</body>
+</html>

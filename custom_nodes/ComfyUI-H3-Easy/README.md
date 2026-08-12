@@ -1,0 +1,49 @@
+# ComfyUI-H3-Easy
+
+Local convenience nodes for MiniMax H3 reference-to-video:
+
+- one mixed-media picker for up to 9 images, 3 videos, 3 standalone audio files, and 12 selected files total;
+- image thumbnails, playable video/audio previews, and per-item reference badges that insert into the user prompt when clicked;
+- automatic `<Picture i>`, `<Video i>`, and `<Audio i>` manifest generation;
+- OpenAI-compatible prompt optimization with configurable base URL, model, and reasoning effort;
+- an in-node, persistent preview/copy panel for the optimized intermediate prompt;
+- a wrapper around ComfyUI's native `MiniMaxH3ReferenceToVideo` node.
+
+## H3 创作台
+
+Open `http://<ComfyUI server>:8188/h3_easy/app` for a simplified web interface.
+It supports both multi-reference generation (images/videos/audio) and H3 FL2VA
+first-frame/optional-last-frame generation, with dedicated image previews for
+the latter. It also supports text prompts, click/drag/paste attachments, repeated
+submissions to ComfyUI's native queue, live progress, cancellation, reusable task
+settings, optimized-prompt inspection, and inline video playback/download.
+
+## LAN privacy mode
+
+On non-loopback addresses the extension requires an H3 account. Ordinary users
+can only access their own uploaded media, jobs, intermediate prompts, and output
+videos. Administrators can see every H3 task and can open the full ComfyUI UI.
+The first administrator is `admin`; its randomly generated initial password is
+written outside the repository to
+`F:\ai\video\comfyui\secrets\h3_easy_admin_initial_password.txt`.
+
+Administrators can create users, disable accounts, and reset passwords from the
+`用户管理` button in H3 Studio. Loopback access (`127.0.0.1`) is treated as the
+local administrator recovery path.
+
+Privacy-aware integrations should use `/h3_easy/api/queue`,
+`/h3_easy/api/history`, and `/h3_easy/api/history/{prompt_id}` after logging in.
+The raw ComfyUI APIs remain available only to administrators.
+
+The optimizer follows MiniMax's official
+[Full-Reference Mode Rewrite Output Format Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)
+and emits the six required sections. Natural references such as `第一张图` are resolved against the manifest and rewritten to exact tags such as `<Picture 1>`.
+
+The API key is intentionally never a workflow widget. Configure either:
+
+1. environment variable `H3_OPENAI_API_KEY`; or
+2. `F:\ai\video\comfyui\secrets\h3_openai_api_key.txt` containing the key on its first line.
+
+The provider address is also server-side rather than a workflow widget. It defaults to
+`http://154.89.152.240:8080`; administrators can override it with the
+`H3_OPENAI_BASE_URL` environment variable before starting ComfyUI.

@@ -1,0 +1,31 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+
+# Never commit runtime credentials, identities, sessions, or databases.
+secrets/*
+!secrets/*.example.txt
+*.sqlite
+*.sqlite3
+*.db
+*.log
+.env
+.env.*
+!.env.example
+
+# Generated media and models stay on the local SSD.
+input/
+output/
+temp/
+models/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
