@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d12">
   <title>H3 创作台</title>
-  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260812-3">
+  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260813-1">
 </head>
 <body>
   <header class="topbar">
@@ -19,7 +19,7 @@
     </a>
     <div class="topbar-actions">
       <span class="connection-pill" id="connection-pill"><i></i><span>正在连接</span></span>
-      <span class="queue-pill" id="queue-pill">队列 0</span>
+      <span class="queue-pill" id="queue-pill">全局队列 0</span>
       <button class="ghost-link" id="admin-users-button" type="button" hidden>用户管理</button>
       <a class="ghost-link" id="comfy-link" href="/" target="_blank" rel="noopener" hidden>节点工作流 ↗</a>
       <span class="account-pill" id="account-pill" hidden></span>
@@ -107,16 +107,24 @@
       </div>
 
       <details class="advanced-panel">
-        <summary>生成设置 <span>默认设置已适合快速测试</span></summary>
+        <summary>生成设置 <span>可选原生高画质与最长 30 秒</span></summary>
         <div class="settings-grid">
           <label>
             <span>画面比例</span>
             <select id="aspect-input">
-              <option value="16:9" selected>16:9 横屏 · 608×352</option>
-              <option value="9:16">9:16 竖屏 · 352×608</option>
-              <option value="1:1">1:1 方形 · 480×480</option>
-              <option value="4:3">4:3 横屏 · 512×384</option>
-              <option value="3:4">3:4 竖屏 · 384×512</option>
+              <option value="16:9" selected>16:9 横屏</option>
+              <option value="9:16">9:16 竖屏</option>
+              <option value="1:1">1:1 方形</option>
+              <option value="4:3">4:3 横屏</option>
+              <option value="3:4">3:4 竖屏</option>
+            </select>
+          </label>
+          <label>
+            <span>分辨率</span>
+            <select id="quality-input">
+              <option value="fast" selected>快速 · 608×352 左右</option>
+              <option value="balanced">均衡 · 896×512 左右</option>
+              <option value="native">原生高画质 · 1344×768 左右</option>
             </select>
           </label>
           <label>
@@ -127,6 +135,10 @@
               <option value="6">6 秒</option>
               <option value="8">8 秒</option>
               <option value="10">10 秒</option>
+              <option value="12">12 秒</option>
+              <option value="15">15 秒 · 训练范围上限</option>
+              <option value="20">20 秒 · 实验</option>
+              <option value="30">30 秒 · 实验</option>
             </select>
           </label>
           <label>
@@ -135,6 +147,7 @@
               <option value="4">4 步 · 草稿</option>
               <option value="8" selected>8 步 · 推荐</option>
               <option value="12">12 步 · 精细</option>
+              <option value="16">16 步 · 更慢</option>
             </select>
           </label>
           <label>
@@ -159,6 +172,12 @@
         </div>
       </details>
 
+      <div class="estimate-banner" id="estimate-banner" aria-live="polite">
+        <div><span>预计生成</span><strong id="draft-run-estimate">正在计算…</strong></div>
+        <div><span>当前排队</span><strong id="draft-queue-estimate">正在读取…</strong></div>
+        <p id="estimate-note">预估会根据这台机器已完成的任务自动校准。</p>
+      </div>
+
       <div class="submit-row">
         <div>
           <strong>可以连续提交</strong>
@@ -179,7 +198,7 @@
         <div class="filter-tabs" id="filter-tabs" role="tablist" aria-label="任务筛选">
           <button class="active" type="button" data-filter="all">全部</button>
           <button type="button" data-filter="active">进行中</button>
-          <button type="button" data-filter="completed">已完成</button>
+          <button type="button" data-filter="completed">已结束</button>
         </div>
       </div>
       <div class="jobs-summary" id="jobs-summary">
@@ -243,6 +262,6 @@
     </form>
     <div class="admin-users" id="admin-users"></div>
   </dialog>
-  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260812-3" defer></script>
+  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260813-1" defer></script>
 </body>
 </html>

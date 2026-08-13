@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import statistics
 import threading
 import time
 import uuid
@@ -55,6 +56,11 @@ ALLOWED_MODELS = {
     "minimax_h3_video_vae_fp16.safetensors",
     "minimax_h3_audio_vae_fp32.safetensors",
 }
+MAX_JOB_DIMENSION = 1344
+MAX_JOB_PIXELS = 1_100_000
+MAX_JOB_LENGTH = 736  # About 30 seconds on H3's 17k+5 frame grid.
+MAX_JOB_STEPS = 16
+FALLBACK_JOB_MS = 180_000
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 PUBLIC_PATHS = {
     "/h3_easy/app",
@@ -134,6 +140,16 @@ def _initialize_database() -> None:
             CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions(expires_at);
             """
         )
+        job_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(jobs)")}
+        for column, definition in (
+            ("started_at", "started_at INTEGER"),
+            ("finished_at", "finished_at INTEGER"),
+            ("cancel_requested_at", "cancel_requested_at INTEGER"),
+        ):
+            if column not in job_columns:
+                connection.execute(f"ALTER TABLE jobs ADD COLUMN {definition}")
+        connection.execute("CREATE INDEX IF NOT EXISTS jobs_status_created_idx ON jobs(status, created_at DESC)")
+        connection.execute("PRAGMA optimize")
         admin = connection.execute("SELECT id FROM users WHERE role = 'admin' LIMIT 1").fetchone()
         if admin is None:
             password = os.environ.get("H3_ADMIN_INITIAL_PASSWORD", "").strip() or _new_password()
@@ -417,6 +433,33 @@ def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], us
                 raise ValueError("工作流模型不在允许列表中")
         if node.get("class_type") == "SaveVideo" and not str(inputs.get("filename_prefix", "")).startswith("video/H3_Studio_"):
             raise ValueError("输出路径无效")
+        if node.get("class_type") in {"H3EasyReferenceToVideo", "MiniMaxH3ImageToVideo"}:
+            try:
+                width = int(inputs.get("width"))
+                height = int(inputs.get("height"))
+                length = int(inputs.get("length"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("生成规格无效") from exc
+            if (
+                width < 32
+                or height < 32
+                or width > MAX_JOB_DIMENSION
+                or height > MAX_JOB_DIMENSION
+                or width % 32
+                or height % 32
+                or width * height > MAX_JOB_PIXELS
+                or length < 5
+                or length > MAX_JOB_LENGTH
+                or length % 17 != 5
+            ):
+                raise ValueError("生成规格超出 H3 创作台允许范围")
+        if node.get("class_type") == "BasicScheduler":
+            try:
+                steps = int(inputs.get("steps"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("采样步数无效") from exc
+            if not 1 <= steps <= MAX_JOB_STEPS:
+                raise ValueError("采样步数超出允许范围")
 
     media_names: set[str] = set()
     for item in meta.get("attachments", []) or []:
@@ -450,22 +493,176 @@ def _can_access_job(prompt_id: str, user: dict[str, Any]) -> bool:
     return owner is not None and (user["role"] == "admin" or owner == int(user["id"]))
 
 
-def _history_error(entry: dict[str, Any]) -> str:
+def _history_events(entry: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
     for message in (entry.get("status") or {}).get("messages", []) or []:
         value = message.get("value") if isinstance(message, dict) else message
-        if isinstance(value, list) and value and value[0] == "execution_error":
+        if isinstance(value, (list, tuple)) and value:
             details = value[1] if len(value) > 1 and isinstance(value[1], dict) else {}
-            return str(details.get("exception_message") or details.get("exception_type") or "任务执行失败")
-        if isinstance(value, list) and value and value[0] == "execution_interrupted":
-            return "任务已取消"
-    return ""
+            events.append((str(value[0]), details))
+    return events
+
+
+def _history_timing(entry: dict[str, Any]) -> tuple[int | None, int | None]:
+    started_at = None
+    finished_at = None
+    for event, details in _history_events(entry):
+        try:
+            timestamp = int(details.get("timestamp"))
+        except (TypeError, ValueError):
+            continue
+        if event == "execution_start":
+            started_at = timestamp if started_at is None else min(started_at, timestamp)
+        if event in {"execution_success", "execution_error", "execution_interrupted"}:
+            finished_at = timestamp if finished_at is None else max(finished_at, timestamp)
+    return started_at, finished_at
+
+
+def _history_error(entry: dict[str, Any]) -> tuple[str, bool]:
+    for event, details in _history_events(entry):
+        if event == "execution_error":
+            return str(details.get("exception_message") or details.get("exception_type") or "任务执行失败"), False
+        if event == "execution_interrupted":
+            return "", True
+    return "", False
 
 
 def _history_result(entry: dict[str, Any]) -> dict[str, Any]:
     outputs = entry.get("outputs") or {}
     output = ((outputs.get("16") or {}).get("images") or [None])[0]
     optimized = ((outputs.get("6") or {}).get("text") or [None])[0]
-    return {"output": output, "optimizedPrompt": optimized, "error": _history_error(entry)}
+    error, cancelled = _history_error(entry)
+    started_at, finished_at = _history_timing(entry)
+    elapsed_ms = max(0, finished_at - started_at) if started_at and finished_at else None
+    return {
+        "output": output,
+        "optimizedPrompt": optimized,
+        "error": error,
+        "cancelled": cancelled,
+        "startedAt": started_at,
+        "finishedAt": finished_at,
+        "elapsedMs": elapsed_ms,
+    }
+
+
+def _aligned_length(seconds: float) -> int:
+    frames = max(5, int(seconds * 24 + 0.5))
+    return frames + ((5 - (frames % 17)) + 17) % 17
+
+
+def _settings_work(settings: dict[str, Any]) -> float:
+    try:
+        width = max(32, int(settings.get("width") or 608))
+        height = max(32, int(settings.get("height") or 352))
+        duration = max(0.2, float(settings.get("duration") or 2))
+        steps = max(1, int(settings.get("steps") or 8))
+    except (TypeError, ValueError):
+        return float(608 * 352 * _aligned_length(2) * 8)
+    return float(width * height * _aligned_length(duration) * steps)
+
+
+def _timing_samples(history: dict[str, Any]) -> list[dict[str, Any]]:
+    samples: list[dict[str, Any]] = []
+    with _db_lock, _connect() as connection:
+        rows = connection.execute(
+            "SELECT prompt_id, job_json, started_at, finished_at FROM jobs WHERE status = 'completed' ORDER BY created_at DESC LIMIT 200"
+        ).fetchall()
+    for row in rows:
+        try:
+            meta = json.loads(row["job_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        started_at = int(row["started_at"]) if row["started_at"] else None
+        finished_at = int(row["finished_at"]) if row["finished_at"] else None
+        entry = history.get(str(row["prompt_id"]))
+        if entry:
+            history_started, history_finished = _history_timing(entry)
+            started_at = history_started or started_at
+            finished_at = history_finished or finished_at
+        if not started_at or not finished_at:
+            continue
+        elapsed_ms = finished_at - started_at
+        if elapsed_ms < 10_000 or elapsed_ms > 12 * 60 * 60 * 1000:
+            continue
+        work = _settings_work(meta.get("settings") or {})
+        if work <= 0:
+            continue
+        samples.append(
+            {
+                "mode": str(meta.get("mode") or "reference"),
+                "rate": elapsed_ms / work,
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+    return samples
+
+
+def _estimate_job_ms(settings: dict[str, Any], mode: str, samples: list[dict[str, Any]]) -> tuple[int, int]:
+    same_mode = [sample for sample in samples if sample["mode"] == mode]
+    selected = same_mode if len(same_mode) >= 2 else samples
+    if selected:
+        rate = statistics.median(float(sample["rate"]) for sample in selected)
+        estimate = int(_settings_work(settings) * rate)
+    else:
+        baseline_work = _settings_work({"width": 608, "height": 352, "duration": 2, "steps": 8})
+        estimate = int(FALLBACK_JOB_MS * _settings_work(settings) / baseline_work)
+    return max(30_000, min(12 * 60 * 60 * 1000, estimate)), len(selected)
+
+
+def _queue_row_meta(row: Any) -> dict[str, Any]:
+    if not isinstance(row, (list, tuple)) or len(row) < 4 or not isinstance(row[3], dict):
+        return {}
+    meta = row[3].get("h3_easy_app")
+    return meta if isinstance(meta, dict) else {}
+
+
+def _queue_metrics(
+    running_rows: list[Any], pending_rows: list[Any], history: dict[str, Any], samples: list[dict[str, Any]]
+) -> tuple[dict[str, dict[str, int]], int, int]:
+    now = _now_ms()
+    metrics: dict[str, dict[str, int]] = {}
+    cursor_ms = 0
+    ahead = 0
+    fallback_queue_ms = int(statistics.median(sample["elapsed_ms"] for sample in samples)) if samples else FALLBACK_JOB_MS
+
+    with _db_lock, _connect() as connection:
+        timing_rows = {
+            str(row["prompt_id"]): row
+            for row in connection.execute("SELECT prompt_id, started_at FROM jobs WHERE status IN ('pending', 'running', 'cancelling')")
+        }
+
+    for row in running_rows:
+        prompt_id = str(row[1])
+        meta = _queue_row_meta(row)
+        estimate_ms, _ = _estimate_job_ms(meta.get("settings") or {}, str(meta.get("mode") or "reference"), samples) if meta else (fallback_queue_ms, 0)
+        timing = timing_rows.get(prompt_id)
+        started_at = int(timing["started_at"]) if timing is not None and timing["started_at"] else now
+        elapsed_ms = max(0, now - started_at)
+        remaining_ms = max(15_000, estimate_ms - elapsed_ms)
+        metrics[prompt_id] = {
+            "queueAhead": 0,
+            "queuePosition": 0,
+            "estimatedWaitMs": 0,
+            "estimatedRunMs": estimate_ms,
+            "estimatedRemainingMs": remaining_ms,
+        }
+        cursor_ms += remaining_ms
+        ahead += 1
+
+    for index, row in enumerate(pending_rows):
+        prompt_id = str(row[1])
+        meta = _queue_row_meta(row)
+        estimate_ms, _ = _estimate_job_ms(meta.get("settings") or {}, str(meta.get("mode") or "reference"), samples) if meta else (fallback_queue_ms, 0)
+        metrics[prompt_id] = {
+            "queueAhead": ahead,
+            "queuePosition": index + 1,
+            "estimatedWaitMs": cursor_ms,
+            "estimatedRunMs": estimate_ms,
+            "estimatedRemainingMs": estimate_ms,
+        }
+        cursor_ms += estimate_ms
+        ahead += 1
+    return metrics, ahead, cursor_ms
 
 
 def _insert_job(prompt_id: str, owner_id: int, meta: dict[str, Any], status: str = "pending") -> None:
@@ -502,10 +699,13 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
                 "SELECT * FROM jobs WHERE owner_user_id = ? ORDER BY created_at DESC LIMIT 100", (user["id"],)
             ).fetchall()
 
+    history = server.prompt_queue.get_history()
     running_rows, pending_rows = server.prompt_queue.get_current_queue_volatile()
     running = {str(row[1]): row for row in running_rows}
-    pending = {str(row[1]): (index + 1, row) for index, row in enumerate(pending_rows)}
-    history = server.prompt_queue.get_history()
+    pending = {str(row[1]): row for row in pending_rows}
+    samples = _timing_samples(history)
+    queue_metrics, queue_remaining, queue_wait_ms = _queue_metrics(running_rows, pending_rows, history, samples)
+    now = _now_ms()
     jobs: list[dict[str, Any]] = []
     for row in rows:
         prompt_id = str(row["prompt_id"])
@@ -515,25 +715,60 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
         stage = "等待运行"
         progress = 0
         result = saved_result
+        started_at = int(row["started_at"]) if row["started_at"] else None
+        finished_at = int(row["finished_at"]) if row["finished_at"] else None
+        cancel_requested_at = int(row["cancel_requested_at"]) if row["cancel_requested_at"] else None
+        estimate_ms, estimate_samples = _estimate_job_ms(
+            meta.get("settings") or {}, str(meta.get("mode") or "reference"), samples
+        )
+        metrics = queue_metrics.get(prompt_id, {})
         if prompt_id in running:
-            status, stage, progress = "running", "正在生成", 5
+            if started_at is None:
+                started_at = now
+            status = "cancelling" if cancel_requested_at else "running"
+            stage = "正在中止生成" if cancel_requested_at else "正在生成"
+            progress = 5
         elif prompt_id in pending:
-            position = pending[prompt_id][0]
-            status, stage, progress = "pending", f"排队第 {position} 位", 0
+            ahead = int(metrics.get("queueAhead", 0))
+            status, stage, progress = "pending", (f"前方 {ahead} 个任务" if ahead else "即将开始"), 0
         elif prompt_id in history:
-            result = _history_result(history[prompt_id])
-            status = "failed" if result.get("error") else "completed"
-            stage = "执行失败" if status == "failed" else "生成完成"
+            result = {**saved_result, **_history_result(history[prompt_id])}
+            started_at = result.get("startedAt") or started_at
+            finished_at = result.get("finishedAt") or finished_at
+            if result.get("cancelled"):
+                status, stage = "cancelled", "已取消"
+            elif result.get("error"):
+                status, stage = "failed", "执行失败"
+            else:
+                status, stage = "completed", "生成完成"
             progress = 100 if status == "completed" else 0
-        elif status in {"pending", "running"}:
+        elif status == "cancelled":
+            stage = "已取消"
+        elif status == "completed":
+            stage, progress = "生成完成", 100
+        elif status == "failed":
+            stage = "执行失败"
+        elif status in {"pending", "running", "cancelling"}:
             status, stage = "failed", "任务已中断"
             result = {**result, "error": "服务重启时任务未完成"}
+            finished_at = finished_at or now
 
-        if status != row["status"] or result != saved_result:
+        if status in {"completed", "failed", "cancelled"} and finished_at is None:
+            finished_at = now
+        elapsed_ms = None
+        if started_at:
+            elapsed_ms = max(0, (finished_at or now) - started_at)
+
+        if (
+            status != row["status"]
+            or result != saved_result
+            or started_at != row["started_at"]
+            or finished_at != row["finished_at"]
+        ):
             with _db_lock, _connect() as connection:
                 connection.execute(
-                    "UPDATE jobs SET status = ?, result_json = ?, updated_at = ? WHERE prompt_id = ?",
-                    (status, json.dumps(result, ensure_ascii=False), _now_ms(), prompt_id),
+                    "UPDATE jobs SET status = ?, result_json = ?, started_at = ?, finished_at = ?, updated_at = ? WHERE prompt_id = ?",
+                    (status, json.dumps(result, ensure_ascii=False), started_at, finished_at, now, prompt_id),
                 )
         jobs.append(
             {
@@ -545,6 +780,15 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
                 "progress": progress,
                 **meta,
                 **result,
+                "startedAt": started_at,
+                "finishedAt": finished_at,
+                "elapsedMs": elapsed_ms,
+                "estimatedRunMs": int(metrics.get("estimatedRunMs", estimate_ms)),
+                "estimatedRemainingMs": int(metrics.get("estimatedRemainingMs", estimate_ms)),
+                "estimatedWaitMs": int(metrics.get("estimatedWaitMs", 0)),
+                "queueAhead": int(metrics.get("queueAhead", 0)),
+                "queuePosition": int(metrics.get("queuePosition", 0)),
+                "estimateSamples": estimate_samples,
             }
         )
 
@@ -556,9 +800,12 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
             }
         for job in jobs:
             job["owner"].update(names.get(job["owner"]["id"], {}))
-    active_ids = set(running) | set(pending)
-    visible_ids = {job["id"] for job in jobs}
-    return {"jobs": jobs, "queue_remaining": len(active_ids & visible_ids)}
+    return {
+        "jobs": jobs,
+        "queue_remaining": queue_remaining,
+        "queue_wait_ms": queue_wait_ms,
+        "estimate_samples": len(samples),
+    }
 
 
 def _output_for_job(server, prompt_id: str) -> dict[str, Any] | None:
@@ -671,6 +918,47 @@ def register_h3_auth(server) -> None:
         path = _safe_media_path(name)
         return web.FileResponse(path, headers={"Cache-Control": "private, no-store", "Content-Type": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
 
+    @routes.get("/h3_easy/api/estimate")
+    async def estimate(request):
+        _request_user(request)
+        try:
+            width = int(request.rel_url.query.get("width", "608"))
+            height = int(request.rel_url.query.get("height", "352"))
+            duration = float(request.rel_url.query.get("duration", "2"))
+            steps = int(request.rel_url.query.get("steps", "8"))
+        except ValueError:
+            return web.json_response({"error": "生成规格无效"}, status=400)
+        if (
+            width < 32
+            or height < 32
+            or width > MAX_JOB_DIMENSION
+            or height > MAX_JOB_DIMENSION
+            or width % 32
+            or height % 32
+            or width * height > MAX_JOB_PIXELS
+            or duration <= 0
+            or _aligned_length(duration) > MAX_JOB_LENGTH
+            or not 1 <= steps <= MAX_JOB_STEPS
+        ):
+            return web.json_response({"error": "生成规格超出允许范围"}, status=400)
+        mode = "first_last" if request.rel_url.query.get("mode") == "first_last" else "reference"
+        history = server.prompt_queue.get_history()
+        samples = _timing_samples(history)
+        settings = {"width": width, "height": height, "duration": duration, "steps": steps}
+        run_ms, selected_samples = _estimate_job_ms(settings, mode, samples)
+        running_rows, pending_rows = server.prompt_queue.get_current_queue_volatile()
+        _, queue_ahead, wait_ms = _queue_metrics(running_rows, pending_rows, history, samples)
+        return web.json_response(
+            {
+                "estimated_run_ms": run_ms,
+                "estimated_wait_ms": wait_ms,
+                "queue_ahead": queue_ahead,
+                "sample_count": selected_samples,
+                "confidence": "calibrated" if selected_samples >= 3 else "rough",
+                "experimental_duration": duration > 15.1,
+            }
+        )
+
     @routes.post("/h3_easy/api/prompt")
     async def prompt(request):
         user = _request_user(request)
@@ -705,6 +993,7 @@ def register_h3_auth(server) -> None:
         return web.json_response(
             {
                 "queue_remaining": data["queue_remaining"],
+                "queue_wait_ms": data["queue_wait_ms"],
                 "running": [job["id"] for job in data["jobs"] if job["status"] == "running"],
                 "pending": [job["id"] for job in data["jobs"] if job["status"] == "pending"],
             }
@@ -742,15 +1031,28 @@ def register_h3_auth(server) -> None:
             raise web.HTTPForbidden(text="无权取消这个任务")
         running, pending = server.prompt_queue.get_current_queue()
         if any(str(row[1]) == prompt_id for row in running):
-            nodes.interrupt_processing()
-        else:
-            server.prompt_queue.delete_queue_item(lambda row: str(row[1]) == prompt_id)
+            now = _now_ms()
             with _db_lock, _connect() as connection:
                 connection.execute(
-                    "UPDATE jobs SET status = 'failed', result_json = ?, updated_at = ? WHERE prompt_id = ?",
-                    (json.dumps({"error": "任务已取消"}, ensure_ascii=False), _now_ms(), prompt_id),
+                    "UPDATE jobs SET status = 'cancelling', cancel_requested_at = ?, updated_at = ? WHERE prompt_id = ?",
+                    (now, now, prompt_id),
                 )
-        return web.json_response({"ok": True})
+            nodes.interrupt_processing()
+            return web.json_response({"ok": True, "state": "cancelling"})
+        if any(str(row[1]) == prompt_id for row in pending):
+            server.prompt_queue.delete_queue_item(lambda row: str(row[1]) == prompt_id)
+            now = _now_ms()
+            with _db_lock, _connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET status = 'cancelled', result_json = ?, finished_at = ?, cancel_requested_at = ?, updated_at = ? WHERE prompt_id = ?",
+                    (json.dumps({"error": "", "cancelled": True}, ensure_ascii=False), now, now, now, prompt_id),
+                )
+            return web.json_response({"ok": True, "state": "cancelled"})
+        with _db_lock, _connect() as connection:
+            row = connection.execute("SELECT status FROM jobs WHERE prompt_id = ?", (prompt_id,)).fetchone()
+        if row and str(row["status"]) in {"completed", "failed", "cancelled"}:
+            return web.json_response({"ok": True, "state": str(row["status"])})
+        return web.json_response({"error": "任务已不在队列中"}, status=409)
 
     @routes.get("/h3_easy/api/output/{prompt_id}")
     async def output(request):

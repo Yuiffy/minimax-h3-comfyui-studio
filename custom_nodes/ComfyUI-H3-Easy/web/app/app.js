@@ -3,11 +3,18 @@
 
   const LIMITS = { image: 9, video: 3, audio: 3, total: 12 };
   const RESOLUTIONS = {
-    "16:9": [608, 352],
-    "9:16": [352, 608],
-    "1:1": [480, 480],
-    "4:3": [512, 384],
-    "3:4": [384, 512],
+    fast: {
+      "16:9": [608, 352], "9:16": [352, 608], "1:1": [480, 480],
+      "4:3": [512, 384], "3:4": [384, 512],
+    },
+    balanced: {
+      "16:9": [896, 512], "9:16": [512, 896], "1:1": [672, 672],
+      "4:3": [768, 576], "3:4": [576, 768],
+    },
+    native: {
+      "16:9": [1344, 768], "9:16": [768, 1344], "1:1": [1024, 1024],
+      "4:3": [1184, 896], "3:4": [896, 1184],
+    },
   };
   const MODE_COPY = {
     reference: {
@@ -132,6 +139,7 @@
     promptHelp: document.querySelector("#prompt-help-text"),
     promptCount: document.querySelector("#prompt-count"),
     aspect: document.querySelector("#aspect-input"),
+    quality: document.querySelector("#quality-input"),
     duration: document.querySelector("#duration-input"),
     steps: document.querySelector("#steps-input"),
     model: document.querySelector("#model-input"),
@@ -145,6 +153,9 @@
     pendingCount: document.querySelector("#pending-count"),
     refreshJobs: document.querySelector("#refresh-jobs"),
     filterTabs: document.querySelector("#filter-tabs"),
+    draftRunEstimate: document.querySelector("#draft-run-estimate"),
+    draftQueueEstimate: document.querySelector("#draft-queue-estimate"),
+    estimateNote: document.querySelector("#estimate-note"),
     toast: document.querySelector("#toast"),
   };
 
@@ -162,6 +173,8 @@
     authenticated: false,
     user: null,
     csrf: "",
+    estimate: null,
+    estimateTimer: null,
   };
 
   async function apiFetch(url, options = {}) {
@@ -555,6 +568,7 @@
       button.textContent = preset[0];
       button.dataset.promptPreset = preset[1];
     });
+    scheduleDraftEstimate();
   }
 
   function updatePromptCount() {
@@ -567,9 +581,11 @@
   }
 
   function currentSettings() {
-    const [width, height] = RESOLUTIONS[elements.aspect.value] || RESOLUTIONS["16:9"];
+    const quality = RESOLUTIONS[elements.quality.value] ? elements.quality.value : "fast";
+    const [width, height] = RESOLUTIONS[quality][elements.aspect.value] || RESOLUTIONS.fast["16:9"];
     return {
       aspect: elements.aspect.value,
+      quality,
       width,
       height,
       duration: Number(elements.duration.value),
@@ -578,6 +594,73 @@
       reasoning: elements.reasoning.value,
       seed: Math.max(0, Math.min(2147483647, Number(elements.seed.value) || 0)),
     };
+  }
+
+  function formatTimeSpan(milliseconds, approximate = false) {
+    const totalSeconds = Math.max(0, Math.round(Number(milliseconds || 0) / 1000));
+    if (approximate) {
+      if (totalSeconds < 60) return "不到 1 分钟";
+      const minutes = Math.max(1, Math.round(totalSeconds / 60));
+      if (minutes < 60) return `约 ${minutes} 分钟`;
+      const hours = Math.floor(minutes / 60);
+      const remainder = minutes % 60;
+      return `约 ${hours} 小时${remainder ? ` ${remainder} 分钟` : ""}`;
+    }
+    if (totalSeconds < 60) return `${totalSeconds} 秒`;
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    if (minutes < 60) return `${minutes} 分${seconds ? ` ${seconds} 秒` : ""}`;
+    const hours = Math.floor(minutes / 60);
+    const remainder = minutes % 60;
+    return `${hours} 小时${remainder ? ` ${remainder} 分` : ""}`;
+  }
+
+  function updateEstimateBanner() {
+    const estimate = state.estimate;
+    if (!estimate) {
+      elements.draftRunEstimate.textContent = "正在计算…";
+      elements.draftQueueEstimate.textContent = "正在读取…";
+      return;
+    }
+    elements.draftRunEstimate.textContent = formatTimeSpan(estimate.estimated_run_ms, true);
+    elements.draftQueueEstimate.textContent = estimate.queue_ahead > 0
+      ? `前方 ${estimate.queue_ahead} 个 · 等待 ${formatTimeSpan(estimate.estimated_wait_ms, true)}`
+      : "当前无需等待";
+    const settings = currentSettings();
+    const notes = [estimate.sample_count > 0
+      ? `基于 ${estimate.sample_count} 次同类/本机任务校准`
+      : "暂无足够历史样本，当前为保守估算"];
+    if (settings.quality === "native") notes.push("原生高画质会显著增加显存和耗时");
+    if (estimate.experimental_duration) notes.push("超过 15 秒超出官方标注训练范围，属于实验生成");
+    elements.estimateNote.textContent = `${notes.join("；")}。`;
+  }
+
+  async function updateDraftEstimate() {
+    clearTimeout(state.estimateTimer);
+    if (!state.authenticated) return;
+    const settings = currentSettings();
+    const query = new URLSearchParams({
+      mode: state.mode,
+      width: String(settings.width),
+      height: String(settings.height),
+      duration: String(settings.duration),
+      steps: String(settings.steps),
+    });
+    try {
+      const response = await apiFetch(`/h3_easy/api/estimate?${query.toString()}`, { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "无法估算耗时");
+      state.estimate = data;
+      updateEstimateBanner();
+    } catch {
+      elements.draftRunEstimate.textContent = "暂时无法估算";
+      elements.draftQueueEstimate.textContent = "稍后自动重试";
+    }
+  }
+
+  function scheduleDraftEstimate() {
+    clearTimeout(state.estimateTimer);
+    state.estimateTimer = setTimeout(updateDraftEstimate, 180);
   }
 
   function serializableMediaItem({ name, original_name, kind, size, has_audio, duration, width, height }) {
@@ -719,7 +802,7 @@
     const settings = currentSettings();
     const meta = {
       kind: "h3_easy_studio",
-      version: 2,
+      version: 3,
       created_at: Date.now(),
       mode: state.mode,
       prompt: userPrompt,
@@ -759,6 +842,9 @@
         number: result.number,
         stage: "已加入队列",
         progress: 0,
+        estimatedRunMs: state.estimate?.estimated_run_ms,
+        estimatedWaitMs: state.estimate?.estimated_wait_ms,
+        queueAhead: state.estimate?.queue_ahead || 0,
       });
       saveLocalJobs();
       renderJobs();
@@ -772,6 +858,7 @@
       randomizeSeed();
       elements.prompt.focus();
       setTimeout(syncJobs, 250);
+      setTimeout(updateDraftEstimate, 350);
     } catch (error) {
       showToast(error.message || String(error), true);
     } finally {
@@ -850,10 +937,11 @@
       if (!state.authenticated) return;
       const data = await fetchJson("/h3_easy/api/jobs");
       for (const job of data.jobs || []) state.jobs.set(job.id, { ...state.jobs.get(job.id), ...job });
-      elements.queuePill.textContent = `队列 ${Number(data.queue_remaining || 0)}`;
+      elements.queuePill.textContent = `全局队列 ${Number(data.queue_remaining || 0)}`;
       setConnection("online", "服务已连接");
       saveLocalJobs();
       renderJobs();
+      scheduleDraftEstimate();
     } catch (error) {
       if (error.name !== "AbortError") setConnection("offline", "连接重试中");
     } finally {
@@ -871,7 +959,7 @@
 
     if (message.type === "status") {
       const remaining = data.status?.exec_info?.queue_remaining;
-      if (Number.isFinite(remaining)) elements.queuePill.textContent = `队列 ${remaining}`;
+      if (Number.isFinite(remaining)) elements.queuePill.textContent = `全局队列 ${remaining}`;
     }
     if (!job) {
       if (["status", "execution_start", "execution_success", "execution_error"].includes(message.type)) setTimeout(syncJobs, 120);
@@ -908,7 +996,7 @@
   }
 
   function statusLabel(status) {
-    return ({ pending: "排队中", running: "生成中", completed: "已完成", failed: "失败", cancelling: "取消中" })[status] || "等待中";
+    return ({ pending: "排队中", running: "生成中", completed: "已完成", failed: "失败", cancelled: "已取消", cancelling: "取消中" })[status] || "等待中";
   }
 
   function relativeTime(timestamp) {
@@ -917,6 +1005,36 @@
     if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
     if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
     return new Date(timestamp).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function jobTimingText(job) {
+    if (job.status === "pending") {
+      const parts = [Number(job.queueAhead || 0) > 0 ? `前方 ${job.queueAhead} 个任务` : "即将开始"];
+      if (Number(job.estimatedWaitMs) > 0) parts.push(`预计等待 ${formatTimeSpan(job.estimatedWaitMs, true)}`);
+      if (Number(job.estimatedRunMs) > 0) parts.push(`预计生成 ${formatTimeSpan(job.estimatedRunMs, true)}`);
+      return parts.join(" · ");
+    }
+    if (["running", "cancelling"].includes(job.status)) {
+      const elapsed = job.startedAt ? Date.now() - Number(job.startedAt) : Number(job.elapsedMs || 0);
+      const parts = [`已耗时 ${formatTimeSpan(elapsed)}`];
+      if (job.status === "cancelling") parts.push("正在安全中止");
+      else if (Number(job.estimatedRunMs) > 0) {
+        const remaining = Math.max(0, Number(job.estimatedRunMs) - elapsed);
+        parts.push(remaining > 0 ? `预计剩余 ${formatTimeSpan(remaining, true)}` : "已超过预估，仍在生成");
+      }
+      return parts.join(" · ");
+    }
+    const elapsed = Number(job.elapsedMs || (job.startedAt && job.finishedAt ? Number(job.finishedAt) - Number(job.startedAt) : 0));
+    if (elapsed > 0) return `${job.status === "cancelled" ? "取消前运行" : "任务耗时"} ${formatTimeSpan(elapsed)}`;
+    if (job.status === "cancelled") return "排队时取消 · 未占用生成时间";
+    return "暂无耗时记录";
+  }
+
+  function updateLiveTimers() {
+    document.querySelectorAll("[data-job-timing]").forEach((element) => {
+      const job = state.jobs.get(element.dataset.jobTiming);
+      if (job) element.textContent = jobTimingText(job);
+    });
   }
 
   function taskButton(label, className, handler) {
@@ -938,6 +1056,15 @@
     };
     const settings = job.settings || {};
     if (settings.aspect) elements.aspect.value = settings.aspect;
+    if (settings.quality && RESOLUTIONS[settings.quality]) {
+      elements.quality.value = settings.quality;
+    } else if (settings.width && settings.height) {
+      const matchedQuality = Object.entries(RESOLUTIONS).find(([, ratios]) => {
+        const size = ratios[settings.aspect || "16:9"];
+        return size?.[0] === Number(settings.width) && size?.[1] === Number(settings.height);
+      })?.[0];
+      elements.quality.value = matchedQuality || "fast";
+    }
     if (settings.duration) elements.duration.value = String(settings.duration);
     if (settings.steps) elements.steps.value = String(settings.steps);
     if (settings.model) elements.model.value = settings.model;
@@ -946,6 +1073,7 @@
     renderAttachments();
     renderFrames();
     updatePromptCount();
+    scheduleDraftEstimate();
     document.querySelector(".composer-panel").scrollIntoView({ behavior: "smooth", block: "start" });
     elements.prompt.focus();
     showToast("任务内容已放回输入区，可以修改后再次提交");
@@ -953,22 +1081,23 @@
 
   async function cancelJob(job) {
     try {
-      const previousStatus = job.status;
       job.status = "cancelling";
       job.stage = "正在取消";
       renderJobs();
-      if (previousStatus === "running") {
-        await apiFetch(`/h3_easy/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
-      } else {
-        await apiFetch(`/h3_easy/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
-        Object.assign(job, { status: "failed", stage: "已取消", error: "任务已从队列取消" });
-        saveLocalJobs();
-        renderJobs();
+      const response = await apiFetch(`/h3_easy/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "取消任务失败");
+      if (data.state === "cancelled") {
+        Object.assign(job, { status: "cancelled", stage: "已取消", error: "", cancelled: true, finishedAt: Date.now() });
       }
-      showToast("已发送取消请求");
+      showToast(data.state === "cancelling" ? "正在安全中止生成" : "任务已从队列取消");
+      saveLocalJobs();
+      renderJobs();
       setTimeout(syncJobs, 250);
+      setTimeout(updateDraftEstimate, 350);
     } catch (error) {
       showToast(error.message || String(error), true);
+      setTimeout(syncJobs, 150);
     }
   }
 
@@ -1002,7 +1131,7 @@
       isFirstLast
         ? (job.frames?.last ? "首帧 + 尾帧" : "仅首帧")
         : `${(job.attachments || []).length} 个素材`,
-      settings.aspect || `${settings.width || 608}:${settings.height || 352}`,
+      `${settings.aspect || "16:9"} · ${settings.width || 608}×${settings.height || 352}`,
       `${settings.duration || 2} 秒`,
       `${settings.steps || 8} 步`,
     ];
@@ -1011,7 +1140,11 @@
       chip.textContent = value;
       meta.append(chip);
     });
-    content.append(top, prompt, meta);
+    const timing = document.createElement("div");
+    timing.className = "job-timing";
+    timing.dataset.jobTiming = job.id;
+    timing.textContent = jobTimingText(job);
+    content.append(top, prompt, meta, timing);
 
     if (["running", "pending", "cancelling"].includes(job.status)) {
       const stage = document.createElement("div");
@@ -1106,7 +1239,7 @@
   function visibleJobs() {
     const all = [...state.jobs.values()].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
     if (state.filter === "active") return all.filter((job) => ["pending", "running", "cancelling"].includes(job.status));
-    if (state.filter === "completed") return all.filter((job) => ["completed", "failed"].includes(job.status));
+    if (state.filter === "completed") return all.filter((job) => ["completed", "failed", "cancelled"].includes(job.status));
     return all;
   }
 
@@ -1250,7 +1383,7 @@
     elements.jobsList.replaceChildren(...jobs.map(createJobCard));
     elements.emptyState.classList.toggle("hidden", jobs.length > 0);
     const all = [...state.jobs.values()];
-    elements.runningCount.textContent = String(all.filter((job) => job.status === "running").length);
+    elements.runningCount.textContent = String(all.filter((job) => ["running", "cancelling"].includes(job.status)).length);
     elements.pendingCount.textContent = String(all.filter((job) => job.status === "pending").length);
   }
 
@@ -1337,6 +1470,9 @@
       elements.prompt.focus();
     }));
     elements.randomSeed.addEventListener("click", randomizeSeed);
+    [elements.aspect, elements.quality, elements.duration, elements.steps].forEach((input) => {
+      input.addEventListener("change", scheduleDraftEstimate);
+    });
     elements.submit.addEventListener("click", submitJob);
     elements.prompt.addEventListener("keydown", (event) => {
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") submitJob();
@@ -1362,6 +1498,7 @@
     updatePromptCount();
     if (await initializeSession()) connectSocket();
     setInterval(() => { if (state.authenticated) syncJobs(); }, 5000);
+    setInterval(updateLiveTimers, 1000);
   }
 
   start();

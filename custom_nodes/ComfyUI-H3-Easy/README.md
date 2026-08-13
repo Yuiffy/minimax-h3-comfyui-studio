@@ -16,7 +16,20 @@ It supports both multi-reference generation (images/videos/audio) and H3 FL2VA
 first-frame/optional-last-frame generation, with dedicated image previews for
 the latter. It also supports text prompts, click/drag/paste attachments, repeated
 submissions to ComfyUI's native queue, live progress, cancellation, reusable task
-settings, optimized-prompt inspection, and inline video playback/download.
+settings, optimized-prompt inspection, and inline video playback/download. Generation
+settings include fast, balanced, and native-resolution presets (up to 1344×768 at
+16:9), 2–30 second durations, and 4–16 sampling steps. Durations above about 15
+seconds are marked experimental because they exceed the range identified by the
+native ComfyUI H3 node.
+
+All users share the single ComfyUI/GPU queue. The app exposes only aggregate queue
+counts and wait estimates to ordinary users, while keeping task content private.
+Each task records start/end/cancel timestamps in the existing SQLite auth database.
+The UI shows queue position, estimated wait/run/remaining time, live elapsed time,
+and final wall-clock duration. Estimates are automatically calibrated from median
+throughput across successful jobs on the local machine. Users can remove their own
+pending jobs or interrupt their own currently running job; administrators retain
+access to all jobs.
 
 ## LAN privacy mode
 
