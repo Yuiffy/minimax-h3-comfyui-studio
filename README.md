@@ -8,7 +8,9 @@
 - 首尾帧：首帧必选、尾帧可选，使用 H3 FL2VA 模型生成自然衔接；
 - OpenAI-compatible 大模型自动优化 Prompt，可切换模型和思考强度，并在任务卡查看/复制模型实际使用的 Prompt；
 - 快速、均衡、原生高画质三档分辨率，2–30 秒时长和 4–16 步采样；
+- 已完成视频可另建 AI 高清化任务，输出标准 1080p、1440p 或 4K，保留原片和音轨；
 - 多任务全局排队、队位与等待预估、实时/最终耗时、取消、历史恢复、复用设置、成片预览与下载；
+- 支持可移动、可自由缩放和画中画的视频浮窗，列表刷新不会重建正在播放的视频；
 - 局域网账号、自助注册、管理员视图和按用户隔离的素材、任务、Prompt 与视频。
 
 ## 使用入口
@@ -21,13 +23,27 @@
 
 ## 规格、耗时与排队
 
-生成设置提供三档分辨率：快速档沿用约 `608×352` 的轻量规格，均衡档约 `896×512`，原生高画质档的 16:9 为 H3 节点默认的 `1344×768`；其他画面比例会使用像素量接近、且宽高均为 32 倍数的尺寸。
+生成设置提供三档 H3 生成网格：快速档沿用约 `608×352` 的轻量规格，均衡档约 `896×512`，原生高画质档的 16:9 为 H3 节点默认的 `1344×768`；其他画面比例会使用像素量接近、且宽高均为 32 倍数的尺寸。`1366×768` 是常见显示器分辨率，但 1366 不能被 32 整除，不适合作为 H3 潜空间网格，因此这里使用 `1344×768`。需要标准交付尺寸时，在视频完成后使用 AI 高清化。
 
 时长可选 2、4、6、8、10、12、15、20 或 30 秒。ComfyUI H3 原生节点将约 5–15 秒标为训练范围，20/30 秒会在页面明确标为实验生成，可能更慢、占用更多显存或不如训练范围稳定。
+
+页面会按“宽 × 高 × 帧数 × 步数”限制本机危险组合，并动态禁用当前画质和步数下超过安全负载的时长。以原生 16:9、12 步为例，当前上限约为 6 秒；如需长视频，先降低生成档位或采样步数，再对满意成片单独高清化。浏览器和服务端都会校验，不能通过手工构造请求绕过。
 
 当前单 GPU 上所有人的任务进入同一个 ComfyUI 队列并依次运行。页面只公开全局数量和等待预估，不公开其他用户的任务内容。每个用户可取消自己的排队任务，也可中止自己正在生成的任务；管理员可管理全部任务。
 
 耗时数据保存在运行目录的 `h3_easy_auth.sqlite3` 中。服务记录任务开始、结束和取消时间，并按分辨率、帧数和采样步数，以本机已完成任务的中位速度估算生成时间。任务提交前会显示预计生成耗时、前方任务数和预计等待时间；任务列表会显示已耗时、预计剩余时间或最终实际耗时。样本越多，预估通常越稳定。
+
+## AI 高清化与视频预览
+
+已完成任务的卡片提供“AI 扩分辨率”。点击后可选择：
+
+- 标准 1080p、1440p 或 4K；
+- 自动模型、Real-ESRGAN 通用 2× / 4×，或动漫视频 4×；
+- 轻微中心裁切并填满标准比例，或完整保留画面并按需留黑边。
+
+高清化是独立的 ComfyUI 任务，与视频生成共用全局队列，因此有独立的排队、耗时、历史和取消状态。处理按单帧读取、AI 放大、立即编码的方式进行，不把整段 4K 帧留在内存；输出为 H.264 MP4，并复用原视频音轨。原片不会覆盖。
+
+任务卡的视频使用浏览器分段读取并关闭循环播放。定时同步只更新状态发生变化的卡片，不会每 5 秒重建所有 `<video>`。点击“浮窗预览”可得到可拖动、右下角可缩放的独立播放器，也可进入浏览器画中画。
 
 ## 隐私模型
 
@@ -98,6 +114,14 @@ Python         F:\ai\video\comfyui\ComfyUI_windows_portable\python_embeded\pytho
 | `models/vae` | `minimax_h3_video_vae_fp16.safetensors` | 视频 VAE |
 | `models/vae` | `minimax_h3_audio_vae_fp32.safetensors` | 音频 VAE |
 
+AI 高清化还需要三个体积较小的 Real-ESRGAN 权重：
+
+| 目录 | 文件 | 用途 |
+|---|---|---|
+| `models/upscale_models` | `RealESRGAN_x2plus.pth` | 通用 2× |
+| `models/upscale_models` | `RealESRGAN_x4plus.pth` | 通用 4× |
+| `models/upscale_models` | `realesr-animevideov3.pth` | 动漫视频 4× |
+
 下载脚本支持断点续传和 SHA-256 校验：
 
 ```powershell
@@ -106,6 +130,12 @@ Python         F:\ai\video\comfyui\ComfyUI_windows_portable\python_embeded\pytho
 ```
 
 下载依赖 `curl.exe`。如 Hugging Face 需要认证，可提前设置 `HF_TOKEN` 或 `HUGGINGFACE_HUB_TOKEN`。代理速度由系统网络/Clash TUN 决定，脚本不强制覆盖代理设置。
+
+高清化模型同样下载到 `F:` 固态盘，并校验发布文件大小和 SHA-256：
+
+```powershell
+python ".\tools\download_h3_upscale_models.py"
+```
 
 ## 安装和更新
 
@@ -128,6 +158,14 @@ Python         F:\ai\video\comfyui\ComfyUI_windows_portable\python_embeded\pytho
    ```
 
 4. 重启 ComfyUI，再访问 `/h3_easy/app`。
+
+当前主机建议使用稳定启动参数，避免 H3 大模型同时占用大量锁页内存和任务缓存：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\tools\configure_comfy_safety.ps1"
+```
+
+脚本为启动命令加入 `--fast-disk --cache-none --disable-pinned-memory --async-offload 1 --reserve-vram 2`。应在队列为空时执行并重启 ComfyUI；`--fast-disk` 的卸载目录仍是 `F:` NVMe。
 
 安装器会：
 
@@ -177,6 +215,8 @@ SECURITY.md                    安全边界与部署提醒
 - `custom_nodes/ComfyUI-H3-Easy/h3_auth.py`：账号、Session、权限、任务归属及受保护文件接口；
 - `custom_nodes/ComfyUI-H3-Easy/web/app/`：创作台前端；
 - `tools/install_h3_easy.py`：当前主机的一键同步安装脚本。
+- `tools/download_h3_upscale_models.py`：高清化模型下载、断点续传和哈希校验；
+- `tools/configure_comfy_safety.ps1`：为当前 Windows 启动脚本设置稳定性参数。
 
 ## 验证与排查
 
@@ -196,6 +236,7 @@ node --check ".\custom_nodes\ComfyUI-H3-Easy\web\app\app.js"
 - 局域网页面仍是旧版本：执行安装脚本后强制刷新浏览器；
 - Prompt provider 报错：检查服务器端 API Key、`H3_OPENAI_BASE_URL` 和代理连接；
 - 模型不存在：核对模型文件名和上表目录，重新运行下载校验脚本；
+- 大任务后整机无响应：先确认服务使用安全启动参数；不要运行页面已标记为超过安全负载的组合；
 - 普通用户无法打开节点界面：这是隐私模式的预期行为，完整 ComfyUI 仅管理员可用；
 - 登录页同时显示登录和注册：强制刷新，确保已加载最新 `app.css`。
 

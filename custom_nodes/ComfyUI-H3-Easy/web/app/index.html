@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d12">
   <title>H3 创作台</title>
-  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260813-2">
+  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260813-3">
 </head>
 <body>
   <header class="topbar">
@@ -123,7 +123,7 @@
       </details>
 
       <details class="advanced-panel">
-        <summary>生成设置 <span>可选原生高画质与最长 30 秒</span></summary>
+        <summary>生成设置 <span>H3 原生网格 · 成片后可转标准 1080p / 1440p / 4K</span></summary>
         <div class="settings-grid">
           <label>
             <span>画面比例</span>
@@ -138,9 +138,9 @@
           <label>
             <span>分辨率</span>
             <select id="quality-input">
-              <option value="fast" selected>快速 · 608×352 左右</option>
-              <option value="balanced">均衡 · 896×512 左右</option>
-              <option value="native">原生高画质 · 1344×768 左右</option>
+              <option value="fast" selected>快速生成 · H3 608×352</option>
+              <option value="balanced">均衡生成 · H3 896×512</option>
+              <option value="native">原生高画质 · H3 1344×768</option>
             </select>
           </label>
           <label>
@@ -278,6 +278,56 @@
     </form>
     <div class="admin-users" id="admin-users"></div>
   </dialog>
-  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260813-2" defer></script>
+
+  <dialog class="upscale-dialog" id="upscale-dialog">
+    <form method="dialog" id="upscale-form">
+      <div class="dialog-heading">
+        <div><span class="eyebrow">AI UPSCALE</span><h2>生成高清版本</h2></div>
+        <button type="button" id="upscale-close" aria-label="关闭">×</button>
+      </div>
+      <div class="upscale-source" id="upscale-source"></div>
+      <div class="upscale-options">
+        <label><span>目标输出</span>
+          <select id="upscale-target">
+            <option value="1080p">标准 1080p · 推荐</option>
+            <option value="1440p">标准 1440p · 更清晰</option>
+            <option value="4k">标准 4K · 较慢</option>
+          </select>
+        </label>
+        <label><span>AI 模型</span>
+          <select id="upscale-model">
+            <option value="auto">自动选择 · 推荐</option>
+            <option value="general_2x">通用 2× · 较快</option>
+            <option value="general_4x">通用 4× · 更多细节</option>
+            <option value="anime_4x">动漫视频 4×</option>
+          </select>
+        </label>
+        <label><span>画面适配</span>
+          <select id="upscale-fit">
+            <option value="crop">填满标准画幅 · 轻微中心裁切</option>
+            <option value="contain">保留完整画面 · 必要时留黑边</option>
+          </select>
+        </label>
+      </div>
+      <p class="upscale-note" id="upscale-note">高清化会创建独立任务并保留原视频与音轨，可照常排队和取消。</p>
+      <div class="dialog-actions">
+        <button class="secondary-button" id="upscale-cancel" type="button">暂不处理</button>
+        <button class="primary-button" id="upscale-submit" type="submit"><span>加入高清化队列</span><b>↗</b></button>
+      </div>
+    </form>
+  </dialog>
+
+  <section class="floating-player" id="floating-player" hidden aria-label="视频浮窗预览">
+    <header id="player-drag-handle">
+      <div><strong id="player-title">视频预览</strong><small>拖动标题栏移动 · 拖动右下角缩放</small></div>
+      <div>
+        <button type="button" id="player-pip" title="画中画">画中画</button>
+        <button type="button" id="player-close" aria-label="关闭预览">×</button>
+      </div>
+    </header>
+    <video id="floating-video" controls playsinline preload="metadata"></video>
+  </section>
+
+  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260813-3" defer></script>
 </body>
 </html>

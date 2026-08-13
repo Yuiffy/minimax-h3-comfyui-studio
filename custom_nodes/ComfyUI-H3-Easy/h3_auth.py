@@ -60,7 +60,27 @@ MAX_JOB_DIMENSION = 1344
 MAX_JOB_PIXELS = 1_100_000
 MAX_JOB_LENGTH = 736  # About 30 seconds on H3's 17k+5 frame grid.
 MAX_JOB_STEPS = 16
+MAX_SAFE_GENERATION_WORK = 2_100_000_000
 FALLBACK_JOB_MS = 180_000
+UPSCALE_MODELS = {
+    "general_2x": "RealESRGAN_x2plus.pth",
+    "general_4x": "RealESRGAN_x4plus.pth",
+    "anime_4x": "realesr-animevideov3.pth",
+}
+STANDARD_OUTPUT_SIZES = {
+    "1080p": {
+        "16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080),
+        "4:3": (1440, 1080), "3:4": (1080, 1440),
+    },
+    "1440p": {
+        "16:9": (2560, 1440), "9:16": (1440, 2560), "1:1": (1440, 1440),
+        "4:3": (1920, 1440), "3:4": (1440, 1920),
+    },
+    "4k": {
+        "16:9": (3840, 2160), "9:16": (2160, 3840), "1:1": (2160, 2160),
+        "4:3": (2880, 2160), "3:4": (2160, 2880),
+    },
+}
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 PUBLIC_PATHS = {
     "/h3_easy/app",
@@ -493,6 +513,8 @@ def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], us
     if classes.count("SaveVideo") != 1 or classes.count("H3OpenAICompatiblePromptOptimizer") != 1:
         raise ValueError("工作流缺少唯一的 Prompt 优化或视频保存节点")
 
+    generation_spec: tuple[int, int, int] | None = None
+    scheduler_steps: int | None = None
     for node in workflow.values():
         inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
         for key in ("unet_name", "clip_name", "vae_name"):
@@ -527,6 +549,7 @@ def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], us
                 or length % 17 != 5
             ):
                 raise ValueError("生成规格超出 H3 创作台允许范围")
+            generation_spec = (width, height, length)
         if node.get("class_type") == "BasicScheduler":
             try:
                 steps = int(inputs.get("steps"))
@@ -534,6 +557,12 @@ def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], us
                 raise ValueError("采样步数无效") from exc
             if not 1 <= steps <= MAX_JOB_STEPS:
                 raise ValueError("采样步数超出允许范围")
+            scheduler_steps = steps
+
+    if generation_spec and scheduler_steps:
+        safety_error = _generation_safety_error(*generation_spec, scheduler_steps)
+        if safety_error:
+            raise ValueError(safety_error)
 
     media_names: set[str] = set()
     for item in meta.get("attachments", []) or []:
@@ -624,11 +653,24 @@ def _aligned_length(seconds: float) -> int:
     return frames + ((5 - (frames % 17)) + 17) % 17
 
 
+def _generation_safety_error(width: int, height: int, length: int, steps: int) -> str | None:
+    work = int(width) * int(height) * int(length) * int(steps)
+    if work <= MAX_SAFE_GENERATION_WORK:
+        return None
+    return (
+        "这组分辨率、时长和采样步数超过本机安全负载。"
+        "请降低一档画质、缩短时长或减少采样步数；成片后可再使用 AI 高清化。"
+    )
+
+
 def _settings_work(settings: dict[str, Any]) -> float:
     try:
         width = max(32, int(settings.get("width") or 608))
         height = max(32, int(settings.get("height") or 352))
         duration = max(0.2, float(settings.get("duration") or 2))
+        if settings.get("upscale"):
+            model_factor = 1.0 if str(settings.get("modelFile", "")).endswith("x2plus.pth") else 1.8
+            return float(width * height * duration * model_factor)
         steps = max(1, int(settings.get("steps") or 8))
     except (TypeError, ValueError):
         return float(608 * 352 * _aligned_length(2) * 8)
@@ -673,10 +715,13 @@ def _timing_samples(history: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _estimate_job_ms(settings: dict[str, Any], mode: str, samples: list[dict[str, Any]]) -> tuple[int, int]:
     same_mode = [sample for sample in samples if sample["mode"] == mode]
-    selected = same_mode if len(same_mode) >= 2 else samples
+    selected = same_mode if len(same_mode) >= 2 else ([] if mode == "upscale" else samples)
     if selected:
         rate = statistics.median(float(sample["rate"]) for sample in selected)
         estimate = int(_settings_work(settings) * rate)
+    elif mode == "upscale":
+        baseline = 1920 * 1080 * 5
+        estimate = int(150_000 * _settings_work(settings) / baseline)
     else:
         baseline_work = _settings_work({"width": 608, "height": 352, "duration": 2, "steps": 8})
         estimate = int(FALLBACK_JOB_MS * _settings_work(settings) / baseline_work)
@@ -795,12 +840,15 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
         estimate_ms, estimate_samples = _estimate_job_ms(
             meta.get("settings") or {}, str(meta.get("mode") or "reference"), samples
         )
+        is_upscale = str(meta.get("mode") or "") == "upscale"
         metrics = queue_metrics.get(prompt_id, {})
         if prompt_id in running:
             if started_at is None:
                 started_at = now
             status = "cancelling" if cancel_requested_at else "running"
-            stage = "正在中止生成" if cancel_requested_at else "正在生成"
+            stage = "正在中止高清化" if cancel_requested_at and is_upscale else (
+                "正在中止生成" if cancel_requested_at else ("正在逐帧 AI 高清化" if is_upscale else "正在生成")
+            )
             progress = 5
         elif prompt_id in pending:
             ahead = int(metrics.get("queueAhead", 0))
@@ -812,14 +860,14 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
             if result.get("cancelled"):
                 status, stage = "cancelled", "已取消"
             elif result.get("error"):
-                status, stage = "failed", "执行失败"
+                status, stage = "failed", "高清化失败" if is_upscale else "执行失败"
             else:
-                status, stage = "completed", "生成完成"
+                status, stage = "completed", "高清化完成" if is_upscale else "生成完成"
             progress = 100 if status == "completed" else 0
         elif status == "cancelled":
             stage = "已取消"
         elif status == "completed":
-            stage, progress = "生成完成", 100
+            stage, progress = ("高清化完成" if is_upscale else "生成完成"), 100
         elif status == "failed":
             stage = "执行失败"
         elif status in {"pending", "running", "cancelling"}:
@@ -1052,6 +1100,9 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
             or not 1 <= steps <= MAX_JOB_STEPS
         ):
             return web.json_response({"error": "生成规格超出允许范围"}, status=400)
+        safety_error = _generation_safety_error(width, height, _aligned_length(duration), steps)
+        if safety_error:
+            return web.json_response({"error": safety_error, "unsafe": True}, status=400)
         mode = "first_last" if request.rel_url.query.get("mode") == "first_last" else "reference"
         history = server.prompt_queue.get_history()
         samples = _timing_samples(history)
@@ -1133,6 +1184,103 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
         user = _request_user(request)
         return web.json_response(_list_jobs(server, user))
 
+    @routes.post("/h3_easy/api/jobs/{prompt_id}/upscale")
+    async def upscale_job(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        source_prompt_id = request.match_info["prompt_id"]
+        if not _can_access_job(source_prompt_id, user):
+            raise web.HTTPForbidden(text="无权高清化这个视频")
+        source_output = _output_for_job(server, source_prompt_id)
+        if not source_output:
+            return web.json_response({"error": "源视频尚未生成完成"}, status=409)
+        source_relative = Path(str(source_output.get("subfolder", ""))) / str(source_output.get("filename", ""))
+        try:
+            source_path = _safe_media_path(source_relative.as_posix(), output=True)
+        except (ValueError, FileNotFoundError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if source_path.stat().st_size <= 0:
+            return web.json_response({"error": "源视频文件不完整，不能高清化"}, status=400)
+
+        data = await request.json()
+        target_tier = str(data.get("target", "1080p")).lower()
+        model_profile = str(data.get("model", "auto")).lower()
+        fit_mode = str(data.get("fit", "crop")).lower()
+        if target_tier not in STANDARD_OUTPUT_SIZES or model_profile not in {"auto", *UPSCALE_MODELS} or fit_mode not in {"crop", "contain"}:
+            return web.json_response({"error": "高清化选项无效"}, status=400)
+
+        with _db_lock, _connect() as connection:
+            source_row = connection.execute("SELECT job_json FROM jobs WHERE prompt_id = ?", (source_prompt_id,)).fetchone()
+        source_meta = json.loads(source_row["job_json"]) if source_row else {}
+        source_settings = source_meta.get("settings") or {}
+        aspect = str(source_settings.get("aspect") or "16:9")
+        if aspect not in STANDARD_OUTPUT_SIZES[target_tier]:
+            aspect = "16:9"
+        target_width, target_height = STANDARD_OUTPUT_SIZES[target_tier][aspect]
+        try:
+            media_meta = _media_metadata(source_path, "video")
+        except av.error.FFmpegError as exc:
+            return web.json_response({"error": f"源视频无法解析: {exc}"}, status=400)
+        source_width = int(media_meta.get("width") or source_settings.get("width") or 0)
+        source_height = int(media_meta.get("height") or source_settings.get("height") or 0)
+        duration = float(media_meta.get("duration") or source_settings.get("duration") or 1)
+        required_scale = max(target_width / max(1, source_width), target_height / max(1, source_height))
+        if model_profile == "auto":
+            model_profile = "general_2x" if required_scale <= 2.05 else "general_4x"
+        model_file = UPSCALE_MODELS[model_profile]
+        model_path = folder_paths.get_full_path("upscale_models", model_file)
+        if not model_path or not Path(model_path).is_file():
+            return web.json_response({"error": f"AI 超分模型尚未安装: {model_file}"}, status=503)
+
+        prompt_id = str(uuid.uuid4())
+        workflow = {
+            "16": {
+                "class_type": "H3VideoAIUpscale",
+                "inputs": {
+                    "source_path": str(source_path),
+                    "model_name": model_file,
+                    "target_width": target_width,
+                    "target_height": target_height,
+                    "fit_mode": fit_mode,
+                    "filename_prefix": f"video/H3_Upscale_{prompt_id[:8]}",
+                },
+            }
+        }
+        meta = {
+            "kind": "h3_easy_studio",
+            "version": 5,
+            "created_at": _now_ms(),
+            "mode": "upscale",
+            "taskType": "upscale",
+            "sourceJobId": source_prompt_id,
+            "sourceOutput": source_output,
+            "prompt": f"AI 高清化 · {str(source_meta.get('prompt') or source_output.get('filename') or '视频')}",
+            "settings": {
+                "upscale": True,
+                "target": target_tier,
+                "aspect": aspect,
+                "width": target_width,
+                "height": target_height,
+                "duration": duration,
+                "sourceWidth": source_width,
+                "sourceHeight": source_height,
+                "modelProfile": model_profile,
+                "modelFile": model_file,
+                "fit": fit_mode,
+            },
+            "owner_user_id": user["id"],
+            "owner_username": user["username"],
+        }
+        extra_data = {"h3_easy_app": meta, "create_time": _now_ms()}
+        valid = await execution.validate_prompt(prompt_id, workflow, None)
+        if not valid[0]:
+            return web.json_response({"error": valid[1], "node_errors": valid[3]}, status=400)
+        number = server.number
+        server.number += 1
+        _insert_job(prompt_id, int(user["id"]), meta)
+        server.prompt_queue.put((number, prompt_id, workflow, extra_data, valid[2], {}))
+        return web.json_response({"prompt_id": prompt_id, "number": number, "node_errors": valid[3]})
+
     @routes.post("/h3_easy/api/jobs/{prompt_id}/cancel")
     async def cancel_job(request):
         user = _request_user(request)
@@ -1178,7 +1326,8 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
         path = _safe_media_path(relative.as_posix(), output=True)
         disposition = "attachment" if request.rel_url.query.get("download") == "1" else "inline"
         headers = {
-            "Cache-Control": "private, no-store",
+            "Cache-Control": "private, no-cache",
+            "Accept-Ranges": "bytes",
             "Content-Type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
             "Content-Disposition": f'{disposition}; filename="{path.name}"',
         }

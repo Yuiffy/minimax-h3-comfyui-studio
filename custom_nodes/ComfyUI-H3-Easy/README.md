@@ -22,6 +22,19 @@ settings include fast, balanced, and native-resolution presets (up to 1344×768 
 seconds are marked experimental because they exceed the range identified by the
 native ComfyUI H3 node.
 
+Completed videos can be submitted as separate, cancellable AI-upscale jobs targeting
+standard 1080p, 1440p, or 4K output. The node streams one frame at a time through a
+Real-ESRGAN model and immediately encodes H.264, then remuxes the source audio. This
+keeps the original file and avoids retaining a full decoded 4K clip in memory. The
+history UI also provides a movable/resizable player and picture-in-picture; keyed task
+cards preserve active video elements across periodic queue refreshes.
+
+H3 dimensions are latent-generation grids and must be multiples of 32. This is why
+the native 16:9 option is 1344×768 instead of the monitor-oriented 1366×768. Standard
+delivery dimensions are applied only by the post-process task. A client-and-server
+workload guard blocks width/height/duration/step combinations that exceed the local
+machine's tested safety budget.
+
 All users share the single ComfyUI/GPU queue. The app exposes only aggregate queue
 counts and wait estimates to ordinary users, while keeping task content private.
 Each task records start/end/cancel timestamps in the existing SQLite auth database.

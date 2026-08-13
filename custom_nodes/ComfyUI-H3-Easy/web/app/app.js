@@ -2,6 +2,7 @@
   "use strict";
 
   const LIMITS = { image: 9, video: 3, audio: 3, total: 12 };
+  const MAX_SAFE_GENERATION_WORK = 2100000000;
   const RESOLUTIONS = {
     fast: {
       "16:9": [608, 352], "9:16": [352, 608], "1:1": [480, 480],
@@ -160,6 +161,22 @@
     draftRunEstimate: document.querySelector("#draft-run-estimate"),
     draftQueueEstimate: document.querySelector("#draft-queue-estimate"),
     estimateNote: document.querySelector("#estimate-note"),
+    upscaleDialog: document.querySelector("#upscale-dialog"),
+    upscaleForm: document.querySelector("#upscale-form"),
+    upscaleClose: document.querySelector("#upscale-close"),
+    upscaleCancel: document.querySelector("#upscale-cancel"),
+    upscaleSource: document.querySelector("#upscale-source"),
+    upscaleTarget: document.querySelector("#upscale-target"),
+    upscaleModel: document.querySelector("#upscale-model"),
+    upscaleFit: document.querySelector("#upscale-fit"),
+    upscaleNote: document.querySelector("#upscale-note"),
+    upscaleSubmit: document.querySelector("#upscale-submit"),
+    floatingPlayer: document.querySelector("#floating-player"),
+    floatingVideo: document.querySelector("#floating-video"),
+    playerTitle: document.querySelector("#player-title"),
+    playerDragHandle: document.querySelector("#player-drag-handle"),
+    playerPip: document.querySelector("#player-pip"),
+    playerClose: document.querySelector("#player-close"),
     toast: document.querySelector("#toast"),
   };
 
@@ -179,6 +196,8 @@
     csrf: "",
     estimate: null,
     estimateTimer: null,
+    jobCards: new Map(),
+    upscaleSourceJob: null,
   };
 
   async function apiFetch(url, options = {}) {
@@ -194,6 +213,7 @@
     state.user = null;
     state.csrf = "";
     state.jobs.clear();
+    state.jobCards.clear();
     state.attachments = [];
     state.frames = { first: null, last: null };
     elements.prompt.value = "";
@@ -210,6 +230,7 @@
 
   function applySession(data) {
     state.jobs.clear();
+    state.jobCards.clear();
     state.authenticated = true;
     state.user = data.user;
     state.csrf = data.csrf_token || "";
@@ -605,6 +626,27 @@
     };
   }
 
+  function generationSafetyMessage(settings = currentSettings()) {
+    const work = settings.width * settings.height * alignedLength(settings.duration) * settings.steps;
+    if (work <= MAX_SAFE_GENERATION_WORK) return "";
+    return "这组画质、时长和采样步数超过本机安全负载。请降低一档画质、缩短时长或减少采样步数；完成后可再使用 AI 高清化。";
+  }
+
+  function refreshGenerationChoices() {
+    const aspect = elements.aspect.value;
+    const names = { fast: "快速生成", balanced: "均衡生成", native: "原生高画质" };
+    [...elements.quality.options].forEach((option) => {
+      const size = RESOLUTIONS[option.value]?.[aspect];
+      if (size) option.textContent = `${names[option.value]} · H3 ${size[0]}×${size[1]}${option.value === "native" ? "（模型原生网格）" : ""}`;
+    });
+    const settings = currentSettings();
+    [...elements.duration.options].forEach((option) => {
+      const candidate = { ...settings, duration: Number(option.value) };
+      option.disabled = Boolean(generationSafetyMessage(candidate));
+      option.title = option.disabled ? "当前画质和步数下超过本机安全负载" : "";
+    });
+  }
+
   function formatTimeSpan(milliseconds, approximate = false) {
     const totalSeconds = Math.max(0, Math.round(Number(milliseconds || 0) / 1000));
     if (approximate) {
@@ -636,6 +678,13 @@
       ? `前方 ${estimate.queue_ahead} 个 · 等待 ${formatTimeSpan(estimate.estimated_wait_ms, true)}`
       : "当前无需等待";
     const settings = currentSettings();
+    const safetyMessage = generationSafetyMessage(settings);
+    if (safetyMessage) {
+      elements.draftRunEstimate.textContent = "已超过安全负载";
+      elements.draftQueueEstimate.textContent = "请先调整生成规格";
+      elements.estimateNote.textContent = safetyMessage;
+      return;
+    }
     const notes = [estimate.sample_count > 0
       ? `基于 ${estimate.sample_count} 次同类/本机任务校准`
       : "暂无足够历史样本，当前为保守估算"];
@@ -648,6 +697,15 @@
     clearTimeout(state.estimateTimer);
     if (!state.authenticated) return;
     const settings = currentSettings();
+    refreshGenerationChoices();
+    const safetyMessage = generationSafetyMessage(settings);
+    if (safetyMessage) {
+      state.estimate = null;
+      elements.draftRunEstimate.textContent = "已超过安全负载";
+      elements.draftQueueEstimate.textContent = "不会提交这个组合";
+      elements.estimateNote.textContent = safetyMessage;
+      return;
+    }
     const query = new URLSearchParams({
       mode: state.mode,
       width: String(settings.width),
@@ -661,9 +719,10 @@
       if (!response.ok) throw new Error(data.error || "无法估算耗时");
       state.estimate = data;
       updateEstimateBanner();
-    } catch {
+    } catch (error) {
       elements.draftRunEstimate.textContent = "暂时无法估算";
       elements.draftQueueEstimate.textContent = "稍后自动重试";
+      if (error?.message) elements.estimateNote.textContent = error.message;
     }
   }
 
@@ -848,6 +907,12 @@
     const attachments = serializableAttachments();
     const frames = serializableFrames();
     const settings = currentSettings();
+    const safetyMessage = generationSafetyMessage(settings);
+    if (safetyMessage) {
+      showToast(safetyMessage, true);
+      document.querySelector(".advanced-panel").open = true;
+      return;
+    }
     elements.submit.disabled = true;
     elements.submit.querySelector("span").textContent = manualMode ? "正在提交…" : "AI 润色中…";
 
@@ -1029,7 +1094,7 @@
     if (message.type === "execution_start") {
       Object.assign(job, { status: "running", stage: "任务开始运行", progress: 1 });
     } else if (message.type === "executing") {
-      if (data.node) job.stage = NODE_STAGES[String(data.node)] || "正在处理";
+      if (data.node) job.stage = job.mode === "upscale" ? "正在逐帧 AI 高清化并保留音轨" : (NODE_STAGES[String(data.node)] || "正在处理");
     } else if (message.type === "progress") {
       const value = Number(data.value || 0);
       const max = Number(data.max || 1);
@@ -1165,6 +1230,95 @@
     }
   }
 
+  function openFloatingPlayer(job) {
+    if (!job?.output) return;
+    const url = outputUrl(job);
+    if (elements.floatingVideo.dataset.jobId !== job.id) {
+      elements.floatingVideo.pause();
+      elements.floatingVideo.src = url;
+      elements.floatingVideo.dataset.jobId = job.id;
+      elements.floatingVideo.load();
+    }
+    elements.playerTitle.textContent = job.mode === "upscale" ? `高清版 · ${job.output.filename || "视频"}` : (job.prompt || job.output.filename || "视频预览");
+    elements.floatingPlayer.hidden = false;
+  }
+
+  function closeFloatingPlayer() {
+    elements.floatingVideo.pause();
+    elements.floatingPlayer.hidden = true;
+  }
+
+  function upscaleTargetSize(job, target) {
+    const aspect = job.settings?.aspect || "16:9";
+    const sizes = {
+      "1080p": { "16:9": [1920,1080], "9:16": [1080,1920], "1:1": [1080,1080], "4:3": [1440,1080], "3:4": [1080,1440] },
+      "1440p": { "16:9": [2560,1440], "9:16": [1440,2560], "1:1": [1440,1440], "4:3": [1920,1440], "3:4": [1440,1920] },
+      "4k": { "16:9": [3840,2160], "9:16": [2160,3840], "1:1": [2160,2160], "4:3": [2880,2160], "3:4": [2160,2880] },
+    };
+    return sizes[target]?.[aspect] || sizes[target]?.["16:9"] || [1920,1080];
+  }
+
+  function updateUpscaleNote() {
+    const job = state.upscaleSourceJob;
+    if (!job) return;
+    const [width, height] = upscaleTargetSize(job, elements.upscaleTarget.value);
+    const source = job.settings || {};
+    const method = elements.upscaleFit.value === "crop" ? "轻微中心裁切并填满" : "完整保留，必要时留黑边";
+    elements.upscaleNote.textContent = `${source.width || "?"}×${source.height || "?"} → ${width}×${height}；${method}。将创建独立任务，原视频和音轨保留。`;
+  }
+
+  function openUpscaleDialog(job) {
+    state.upscaleSourceJob = job;
+    elements.upscaleSource.textContent = job.mode === "upscale"
+      ? `基于现有高清版：${job.output?.filename || job.prompt}`
+      : `源视频：${job.prompt || job.output?.filename || "已完成视频"}`;
+    elements.upscaleTarget.value = job.settings?.width >= 2500 ? "4k" : "1080p";
+    elements.upscaleModel.value = "auto";
+    elements.upscaleFit.value = "crop";
+    updateUpscaleNote();
+    elements.upscaleDialog.showModal();
+  }
+
+  async function submitUpscale(event) {
+    event.preventDefault();
+    const source = state.upscaleSourceJob;
+    if (!source?.output) return;
+    elements.upscaleSubmit.disabled = true;
+    elements.upscaleSubmit.querySelector("span").textContent = "正在加入队列…";
+    try {
+      const response = await apiFetch(`/h3_easy/api/jobs/${encodeURIComponent(source.id)}/upscale`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: elements.upscaleTarget.value, model: elements.upscaleModel.value, fit: elements.upscaleFit.value }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "高清化任务提交失败");
+      const [width, height] = upscaleTargetSize(source, elements.upscaleTarget.value);
+      state.jobs.set(data.prompt_id, {
+        id: data.prompt_id,
+        createdAt: Date.now(),
+        mode: "upscale",
+        taskType: "upscale",
+        sourceJobId: source.id,
+        prompt: `AI 高清化 · ${source.prompt || source.output.filename || "视频"}`,
+        settings: { upscale: true, aspect: source.settings?.aspect || "16:9", width, height, target: elements.upscaleTarget.value, duration: source.settings?.duration },
+        status: "pending",
+        stage: "已加入高清化队列",
+        progress: 0,
+      });
+      elements.upscaleDialog.close();
+      state.upscaleSourceJob = null;
+      renderJobs();
+      showToast("高清化任务已加入队列，原视频会保留");
+      setTimeout(syncJobs, 250);
+    } catch (error) {
+      showToast(error.message || String(error), true);
+    } finally {
+      elements.upscaleSubmit.disabled = false;
+      elements.upscaleSubmit.querySelector("span").textContent = "加入高清化队列";
+    }
+  }
+
   function createJobCard(job) {
     const card = document.createElement("article");
     card.className = "job-card";
@@ -1189,16 +1343,19 @@
     meta.className = "job-meta";
     const settings = job.settings || {};
     const isFirstLast = job.mode === "first_last";
+    const isUpscale = job.mode === "upscale" || job.taskType === "upscale";
     const metaValues = [
       ...(state.user?.role === "admin" && job.owner?.username ? [`用户：${job.owner.display_name || job.owner.username}`] : []),
-      isFirstLast ? "首尾帧" : "参考素材",
-      job.promptMode === "manual" ? "手动 H3 Prompt" : "AI 润色",
-      isFirstLast
+      isUpscale ? "AI 高清化" : (isFirstLast ? "首尾帧" : "参考素材"),
+      ...(isUpscale ? [] : [job.promptMode === "manual" ? "手动 H3 Prompt" : "AI 润色"]),
+      isUpscale
+        ? `${settings.sourceWidth || "?"}×${settings.sourceHeight || "?"} → ${settings.width || "?"}×${settings.height || "?"}`
+        : isFirstLast
         ? (job.frames?.last ? "首帧 + 尾帧" : "仅首帧")
         : `${(job.attachments || []).length} 个素材`,
-      `${settings.aspect || "16:9"} · ${settings.width || 608}×${settings.height || 352}`,
+      ...(isUpscale ? [settings.modelProfile === "anime_4x" ? "动漫视频模型" : "Real-ESRGAN"] : [`${settings.aspect || "16:9"} · H3 ${settings.width || 608}×${settings.height || 352}`]),
       `${settings.duration || 2} 秒`,
-      `${settings.steps || 8} 步`,
+      ...(!isUpscale ? [`${settings.steps || 8} 步`] : []),
     ];
     metaValues.forEach((value) => {
       const chip = document.createElement("span");
@@ -1237,7 +1394,13 @@
       video.controls = true;
       video.preload = "metadata";
       video.playsInline = true;
-      preview.append(video);
+      video.loop = false;
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "preview-open-button";
+      open.textContent = "浮窗预览";
+      open.addEventListener("click", () => openFloatingPlayer(job));
+      preview.append(video, open);
     } else {
       const sourceImage = isFirstLast
         ? job.frames?.first
@@ -1264,8 +1427,9 @@
 
     const actions = document.createElement("div");
     actions.className = "job-actions";
-    actions.append(taskButton("复用设置", "primary", () => restoreJob(job)));
+    if (!isUpscale) actions.append(taskButton("复用设置", "primary", () => restoreJob(job)));
     if (job.output) {
+      actions.append(taskButton("浮窗预览", "primary", () => openFloatingPlayer(job)));
       const download = document.createElement("a");
       download.className = "task-button";
       download.textContent = "下载视频";
@@ -1275,6 +1439,7 @@
       download.style.alignItems = "center";
       download.style.textDecoration = "none";
       actions.append(download);
+      actions.append(taskButton("AI 扩分辨率", "", () => openUpscaleDialog(job)));
     }
     if (job.optimizedPrompt) {
       const promptKind = job.promptMode === "manual" ? "手动 Prompt" : "AI 润色 Prompt";
@@ -1316,6 +1481,15 @@
     if (state.filter === "active") return all.filter((job) => ["pending", "running", "cancelling"].includes(job.status));
     if (state.filter === "completed") return all.filter((job) => ["completed", "failed", "cancelled"].includes(job.status));
     return all;
+  }
+
+  function jobRenderKey(job) {
+    return JSON.stringify({
+      status: job.status, stage: job.stage, progress: job.progress, error: job.error,
+      output: job.output, prompt: job.prompt, mode: job.mode, taskType: job.taskType,
+      settings: job.settings, owner: job.owner, optimizedPrompt: job.optimizedPrompt,
+      attachments: job.attachments, frames: job.frames,
+    });
   }
 
   async function handleLogin(event) {
@@ -1455,7 +1629,32 @@
 
   function renderJobs() {
     const jobs = visibleJobs();
-    elements.jobsList.replaceChildren(...jobs.map(createJobCard));
+    const desired = [];
+    jobs.forEach((job) => {
+      const key = jobRenderKey(job);
+      let card = state.jobCards.get(job.id);
+      if (!card || card.dataset.renderKey !== key) {
+        if (card && document.fullscreenElement && card.contains(document.fullscreenElement)) {
+          desired.push(card);
+          return;
+        }
+        card = createJobCard(job);
+        card.dataset.jobId = job.id;
+        card.dataset.renderKey = key;
+        state.jobCards.set(job.id, card);
+      }
+      desired.push(card);
+    });
+    const desiredSet = new Set(desired);
+    let cursor = elements.jobsList.firstChild;
+    desired.forEach((card) => {
+      if (card === cursor) {
+        cursor = cursor.nextSibling;
+      } else {
+        elements.jobsList.insertBefore(card, cursor);
+      }
+    });
+    [...elements.jobsList.children].forEach((card) => { if (!desiredSet.has(card)) card.remove(); });
     elements.emptyState.classList.toggle("hidden", jobs.length > 0);
     const all = [...state.jobs.values()];
     elements.runningCount.textContent = String(all.filter((job) => ["running", "cancelling"].includes(job.status)).length);
@@ -1481,6 +1680,37 @@
     elements.adminUsersButton.addEventListener("click", openAdminUsers);
     elements.adminClose.addEventListener("click", () => elements.adminDialog.close());
     elements.adminCreateForm.addEventListener("submit", createAdminUser);
+    elements.upscaleForm.addEventListener("submit", submitUpscale);
+    elements.upscaleClose.addEventListener("click", () => elements.upscaleDialog.close());
+    elements.upscaleCancel.addEventListener("click", () => elements.upscaleDialog.close());
+    [elements.upscaleTarget, elements.upscaleFit].forEach((input) => input.addEventListener("change", updateUpscaleNote));
+    elements.playerClose.addEventListener("click", closeFloatingPlayer);
+    elements.playerPip.addEventListener("click", async () => {
+      try {
+        if (document.pictureInPictureElement) await document.exitPictureInPicture();
+        else if (document.pictureInPictureEnabled) await elements.floatingVideo.requestPictureInPicture();
+      } catch (error) { showToast(error.message || "浏览器不支持画中画", true); }
+    });
+    elements.playerDragHandle.addEventListener("pointerdown", (event) => {
+      if (event.target.closest("button")) return;
+      const rect = elements.floatingPlayer.getBoundingClientRect();
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const startLeft = rect.left;
+      const startTop = rect.top;
+      const move = (moveEvent) => {
+        const left = Math.max(0, Math.min(window.innerWidth - 100, startLeft + moveEvent.clientX - startX));
+        const top = Math.max(0, Math.min(window.innerHeight - 60, startTop + moveEvent.clientY - startY));
+        elements.floatingPlayer.style.left = `${left}px`;
+        elements.floatingPlayer.style.top = `${top}px`;
+      };
+      const stop = () => {
+        document.removeEventListener("pointermove", move);
+        document.removeEventListener("pointerup", stop);
+      };
+      document.addEventListener("pointermove", move);
+      document.addEventListener("pointerup", stop);
+    });
     elements.modeSelector.addEventListener("click", (event) => {
       const button = event.target.closest("button[data-mode]");
       if (button) setMode(button.dataset.mode);
@@ -1547,7 +1777,7 @@
     }));
     elements.randomSeed.addEventListener("click", randomizeSeed);
     [elements.aspect, elements.quality, elements.duration, elements.steps].forEach((input) => {
-      input.addEventListener("change", scheduleDraftEstimate);
+      input.addEventListener("change", () => { refreshGenerationChoices(); scheduleDraftEstimate(); });
     });
     elements.submit.addEventListener("click", submitJob);
     elements.prompt.addEventListener("keydown", (event) => {
@@ -1562,6 +1792,9 @@
       renderJobs();
     });
     document.addEventListener("visibilitychange", () => { if (!document.hidden) syncJobs(); });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !elements.floatingPlayer.hidden && !document.fullscreenElement) closeFloatingPlayer();
+    });
   }
 
   async function start() {
@@ -1571,6 +1804,7 @@
     renderAttachments();
     renderFrames();
     setManualPromptEnabled(false);
+    refreshGenerationChoices();
     renderJobs();
     updatePromptCount();
     if (await initializeSession()) connectSocket();

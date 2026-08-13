@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import os
 import re
@@ -13,13 +14,17 @@ from pathlib import Path
 from typing import Any
 
 import av
+import comfy.model_management
+import comfy.utils
 import folder_paths
 import nodes
 import torch
+import torch.nn.functional as torch_functional
 from aiohttp import web
 from comfy_api.latest import ComfyExtension, InputImpl, io, ui
 from comfy_extras.nodes_audio import load as load_audio_file
 from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
+from comfy_extras.nodes_upscale_model import ImageUpscaleWithModel, UpscaleModelLoader
 from server import PromptServer
 
 from .h3_auth import register_h3_auth
@@ -59,6 +64,11 @@ DEFAULT_REFERENCE_ITEMS_JSON = json.dumps(
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"}
+H3_UPSCALE_MODELS = {
+    "RealESRGAN_x2plus.pth",
+    "RealESRGAN_x4plus.pth",
+    "realesr-animevideov3.pth",
+}
 
 
 H3_PROMPT_GUIDE = """You are the rewrite engine for MiniMax H3 full-reference mode (ref2va).
@@ -546,6 +556,185 @@ class H3EasyReferenceToVideo(io.ComfyNode):
         )
 
 
+def _validated_output_video_path(value: str) -> Path:
+    output_root = Path(folder_paths.get_output_directory()).resolve()
+    path = Path(value).resolve()
+    try:
+        path.relative_to(output_root)
+    except ValueError as exc:
+        raise ValueError("高清化源视频必须位于 ComfyUI 输出目录") from exc
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise ValueError("高清化源视频不存在或文件不完整")
+    return path
+
+
+def _prepare_upscale_frame(image: torch.Tensor, target_width: int, target_height: int, fit_mode: str) -> torch.Tensor:
+    source_height, source_width = int(image.shape[1]), int(image.shape[2])
+    target_ratio = target_width / target_height
+    source_ratio = source_width / source_height
+    if fit_mode == "crop":
+        if source_ratio > target_ratio:
+            crop_width = max(2, int(round(source_height * target_ratio)))
+            left = max(0, (source_width - crop_width) // 2)
+            image = image[:, :, left : left + crop_width, :]
+        elif source_ratio < target_ratio:
+            crop_height = max(2, int(round(source_width / target_ratio)))
+            top = max(0, (source_height - crop_height) // 2)
+            image = image[:, top : top + crop_height, :, :]
+    return image
+
+
+def _finish_upscale_frame(image: torch.Tensor, target_width: int, target_height: int, fit_mode: str) -> torch.Tensor:
+    channels_first = image.movedim(-1, 1).float()
+    source_height, source_width = int(image.shape[1]), int(image.shape[2])
+    if fit_mode == "contain":
+        scale = min(target_width / source_width, target_height / source_height)
+        scaled_width = max(2, min(target_width, int(round(source_width * scale))))
+        scaled_height = max(2, min(target_height, int(round(source_height * scale))))
+        scaled = torch_functional.interpolate(
+            channels_first, size=(scaled_height, scaled_width), mode="bicubic", align_corners=False, antialias=True
+        )
+        output = torch.zeros(
+            (1, channels_first.shape[1], target_height, target_width), dtype=scaled.dtype, device=scaled.device
+        )
+        top = (target_height - scaled_height) // 2
+        left = (target_width - scaled_width) // 2
+        output[:, :, top : top + scaled_height, left : left + scaled_width] = scaled
+    else:
+        output = torch_functional.interpolate(
+            channels_first, size=(target_height, target_width), mode="bicubic", align_corners=False, antialias=True
+        )
+    return output.movedim(1, -1).clamp_(0, 1)
+
+
+def _packet_stream(container, input_stream, output_stream):
+    for packet in container.demux(input_stream):
+        if packet.dts is None:
+            continue
+        timestamp = float(packet.dts * packet.time_base)
+        packet.stream = output_stream
+        yield timestamp, packet
+
+
+def _remux_source_audio(video_only_path: Path, source_path: Path, target_path: Path) -> None:
+    with av.open(str(video_only_path)) as video_container, av.open(str(source_path)) as source_container:
+        source_audio = next(iter(source_container.streams.audio), None)
+        if source_audio is None:
+            os.replace(video_only_path, target_path)
+            return
+        with av.open(str(target_path), mode="w") as output_container:
+            video_input = video_container.streams.video[0]
+            video_output = output_container.add_stream_from_template(video_input)
+            audio_output = output_container.add_stream_from_template(source_audio)
+            streams = [
+                _packet_stream(video_container, video_input, video_output),
+                _packet_stream(source_container, source_audio, audio_output),
+            ]
+            for _, packet in heapq.merge(*streams, key=lambda item: item[0]):
+                output_container.mux(packet)
+
+
+class H3VideoAIUpscale(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        available = [name for name in folder_paths.get_filename_list("upscale_models") if name in H3_UPSCALE_MODELS]
+        return io.Schema(
+            node_id="H3VideoAIUpscale",
+            display_name="H3 视频 AI 高清化（流式）",
+            category="MiniMax H3/Easy",
+            description="逐帧 AI 超分并立即编码，保留原视频音轨，避免整段 4K 帧驻留内存。",
+            inputs=[
+                io.String.Input("source_path", multiline=False),
+                io.Combo.Input("model_name", options=available or sorted(H3_UPSCALE_MODELS)),
+                io.Int.Input("target_width", default=1920, min=320, max=3840, step=2),
+                io.Int.Input("target_height", default=1080, min=320, max=3840, step=2),
+                io.Combo.Input("fit_mode", options=["crop", "contain"], default="crop"),
+                io.String.Input("filename_prefix", default="video/H3_Upscale"),
+            ],
+            is_output_node=True,
+            outputs=[io.String.Output(display_name="输出文件")],
+        )
+
+    @classmethod
+    def validate_inputs(cls, source_path, model_name, target_width, target_height, fit_mode, filename_prefix):
+        try:
+            _validated_output_video_path(source_path)
+        except ValueError as exc:
+            return str(exc)
+        if model_name not in H3_UPSCALE_MODELS or model_name not in folder_paths.get_filename_list("upscale_models"):
+            return "指定的 AI 超分模型尚未安装"
+        if target_width % 2 or target_height % 2 or target_width * target_height > 3840 * 2160:
+            return "目标分辨率必须为偶数，且不能超过 4K 像素量"
+        if fit_mode not in {"crop", "contain"}:
+            return "画面适配方式无效"
+        if not str(filename_prefix).startswith("video/H3_Upscale_"):
+            return "高清化输出路径无效"
+        return True
+
+    @classmethod
+    def execute(cls, source_path, model_name, target_width, target_height, fit_mode, filename_prefix):
+        source = _validated_output_video_path(source_path)
+        target_width, target_height = int(target_width), int(target_height)
+        full_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix, folder_paths.get_output_directory(), target_width, target_height
+        )
+        final_path = Path(full_folder) / f"{filename}_{counter:05}_.mp4"
+        temp_root = Path(folder_paths.get_temp_directory())
+        temp_root.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid4().hex
+        video_only_path = temp_root / f"h3_upscale_{token}_video.mp4"
+        remux_path = temp_root / f"h3_upscale_{token}_final.mp4"
+        loader_output = UpscaleModelLoader.execute(model_name)
+        upscale_model = loader_output[0]
+
+        try:
+            with av.open(str(source)) as input_container:
+                input_stream = input_container.streams.video[0]
+                frame_rate = input_stream.average_rate or input_stream.guessed_rate or 24
+                total_frames = int(input_stream.frames or 0)
+                if total_frames <= 0 and input_stream.duration:
+                    total_frames = max(1, int(float(input_stream.duration * input_stream.time_base * frame_rate)))
+                progress = comfy.utils.ProgressBar(max(1, total_frames))
+                with av.open(str(video_only_path), mode="w") as output_container:
+                    output_stream = output_container.add_stream("libx264", rate=frame_rate)
+                    output_stream.width = target_width
+                    output_stream.height = target_height
+                    output_stream.pix_fmt = "yuv420p"
+                    output_stream.options = {"preset": "fast", "crf": "18", "movflags": "+faststart"}
+                    frame_index = 0
+                    for frame in input_container.decode(input_stream):
+                        comfy.model_management.throw_exception_if_processing_interrupted()
+                        array = frame.to_ndarray(format="rgb24")
+                        image = torch.from_numpy(array).unsqueeze(0).float().div_(255.0)
+                        image = _prepare_upscale_frame(image, target_width, target_height, fit_mode)
+                        enlarged = ImageUpscaleWithModel.execute(upscale_model, image)[0]
+                        finished = _finish_upscale_frame(enlarged, target_width, target_height, fit_mode)
+                        encoded_frame = av.VideoFrame.from_ndarray(
+                            finished[0].mul(255).round().to(torch.uint8).cpu().numpy(), format="rgb24"
+                        )
+                        for packet in output_stream.encode(encoded_frame):
+                            output_container.mux(packet)
+                        frame_index += 1
+                        progress.update_absolute(frame_index, max(frame_index, total_frames))
+                        del array, image, enlarged, finished, encoded_frame
+                    for packet in output_stream.encode():
+                        output_container.mux(packet)
+
+            _remux_source_audio(video_only_path, source, remux_path)
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(remux_path, final_path)
+        finally:
+            video_only_path.unlink(missing_ok=True)
+            remux_path.unlink(missing_ok=True)
+            comfy.model_management.unload_model_and_clones(upscale_model.patcher)
+            del upscale_model
+            comfy.model_management.cleanup_models()
+            comfy.model_management.soft_empty_cache()
+
+        result = ui.SavedResult(final_path.name, subfolder, io.FolderType.output)
+        return io.NodeOutput(str(final_path), ui=ui.PreviewVideo([result]))
+
+
 @PromptServer.instance.routes.post("/h3_easy/upload")
 async def h3_easy_upload(request):
     post = await request.post()
@@ -611,7 +800,7 @@ async def h3_easy_app(_request):
 
 class H3EasyExtension(ComfyExtension):
     async def get_node_list(self):
-        return [H3EasyReferenceMedia, H3OpenAICompatiblePromptOptimizer, H3EasyReferenceToVideo]
+        return [H3EasyReferenceMedia, H3OpenAICompatiblePromptOptimizer, H3EasyReferenceToVideo, H3VideoAIUpscale]
 
 
 async def comfy_entrypoint() -> H3EasyExtension:
