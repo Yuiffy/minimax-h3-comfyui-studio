@@ -73,6 +73,7 @@ PUBLIC_PREFIXES = ("/extensions/ComfyUI-H3-Easy/app/",)
 _db_lock = threading.RLock()
 _login_attempts: dict[str, list[float]] = {}
 _register_attempts: dict[str, list[float]] = {}
+_optimize_attempts: dict[str, list[float]] = {}
 _registered = False
 
 
@@ -294,6 +295,10 @@ def _rate_limit_register(request: web.Request) -> None:
     _rate_limit(request, _register_attempts, 5, "注册次数过多，请十分钟后再试")
 
 
+def _rate_limit_optimize(request: web.Request) -> None:
+    _rate_limit(request, _optimize_attempts, 30, "Prompt 润色请求过多，请十分钟后再试")
+
+
 def _authenticate(username: str, password: str) -> dict[str, Any] | None:
     with _db_lock, _connect() as connection:
         row = connection.execute("SELECT * FROM users WHERE username = ? AND active = 1", (username,)).fetchone()
@@ -414,6 +419,69 @@ def _media_owned(name: str, user: dict[str, Any]) -> bool:
     return row is not None and (user["role"] == "admin" or int(row["owner_user_id"]) == int(user["id"]))
 
 
+def _optimizer_manifest(data: dict[str, Any], user: dict[str, Any]) -> str:
+    mode = "first_last" if data.get("mode") == "first_last" else "reference"
+    if mode == "first_last":
+        frames = data.get("frames") or {}
+        first = frames.get("first") if isinstance(frames, dict) else None
+        last = frames.get("last") if isinstance(frames, dict) else None
+        if not isinstance(first, dict) or not first.get("name") or not _media_owned(str(first["name"]), user):
+            raise ValueError("首尾帧模式缺少可访问的首帧")
+        if last and (not isinstance(last, dict) or not last.get("name") or not _media_owned(str(last["name"]), user)):
+            raise ValueError("尾帧不属于当前用户")
+        return "\n".join(
+            [
+                "MODE: first_last",
+                "first_frame: supplied through the dedicated first_frame model input",
+                f"last_frame: {'supplied through the dedicated last_frame model input' if last else 'not supplied'}",
+                "Do not emit Picture/Video/Audio tags in the optimized prompt.",
+            ]
+        )
+
+    attachments = data.get("attachments") or []
+    if not isinstance(attachments, list) or not 1 <= len(attachments) <= 12:
+        raise ValueError("参考素材需为 1–12 个")
+    names = [str(item.get("name", "")) for item in attachments if isinstance(item, dict)]
+    if len(names) != len(attachments) or any(not name for name in names):
+        raise ValueError("参考素材列表无效")
+    placeholders = ",".join("?" for _ in names)
+    with _db_lock, _connect() as connection:
+        rows = {
+            str(row["stored_name"]): row
+            for row in connection.execute(
+                f"SELECT stored_name, owner_user_id, original_name, kind FROM media WHERE stored_name IN ({placeholders})",
+                names,
+            )
+        }
+    records: list[dict[str, Any]] = []
+    for name in names:
+        row = rows.get(name)
+        if row is None or (user["role"] != "admin" and int(row["owner_user_id"]) != int(user["id"])):
+            raise ValueError("参考素材不属于当前用户")
+        records.append(
+            {
+                "name": name,
+                "original_name": Path(str(row["original_name"])).name[:200],
+                "kind": str(row["kind"]),
+            }
+        )
+    grouped = {kind: [item for item in records if item["kind"] == kind] for kind in ("image", "video", "audio")}
+    if len(grouped["image"]) > 9 or len(grouped["video"]) > 3 or len(grouped["audio"]) > 3:
+        raise ValueError("参考素材数量超出限制")
+    lines = [f"<Picture {index}> = image file {item['original_name']}" for index, item in enumerate(grouped["image"], 1)]
+    audio_index = 0
+    for video_index, item in enumerate(grouped["video"], 1):
+        metadata = _media_metadata(_safe_media_path(item["name"]), "video")
+        if metadata.get("has_audio"):
+            audio_index += 1
+            lines.append(f"<Audio {audio_index}> = soundtrack embedded in video file {item['original_name']}")
+        lines.append(f"<Video {video_index}> = video file {item['original_name']}")
+    for item in grouped["audio"]:
+        audio_index += 1
+        lines.append(f"<Audio {audio_index}> = standalone audio file {item['original_name']}")
+    return "\n".join(lines)
+
+
 def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], user: dict[str, Any]) -> None:
     if not isinstance(workflow, dict) or not 12 <= len(workflow) <= 22:
         raise ValueError("工作流结构无效")
@@ -433,6 +501,12 @@ def _validate_workflow_access(workflow: dict[str, Any], meta: dict[str, Any], us
                 raise ValueError("工作流模型不在允许列表中")
         if node.get("class_type") == "SaveVideo" and not str(inputs.get("filename_prefix", "")).startswith("video/H3_Studio_"):
             raise ValueError("输出路径无效")
+        if node.get("class_type") == "H3OpenAICompatiblePromptOptimizer":
+            final_prompt = str(inputs.get("user_prompt", "")).strip()
+            if not final_prompt or len(final_prompt) > 30_000:
+                raise ValueError("最终 Prompt 为空或过长")
+            if len(str(inputs.get("model", ""))) > 200:
+                raise ValueError("Prompt 模型名称过长")
         if node.get("class_type") in {"H3EasyReferenceToVideo", "MiniMaxH3ImageToVideo"}:
             try:
                 width = int(inputs.get("width"))
@@ -819,7 +893,7 @@ def _output_for_job(server, prompt_id: str) -> dict[str, Any] | None:
     return _history_result(entry).get("output") if entry else None
 
 
-def register_h3_auth(server) -> None:
+def register_h3_auth(server, optimize_prompt=None) -> None:
     global _registered
     if _registered:
         return
@@ -917,6 +991,43 @@ def register_h3_auth(server) -> None:
             raise web.HTTPForbidden(text="无权访问这个素材")
         path = _safe_media_path(name)
         return web.FileResponse(path, headers={"Cache-Control": "private, no-store", "Content-Type": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
+
+    @routes.post("/h3_easy/api/optimize")
+    async def optimize(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        _rate_limit_optimize(request)
+        if optimize_prompt is None:
+            return web.json_response({"error": "Prompt 润色服务尚未加载"}, status=503)
+        data = await request.json()
+        user_prompt = str(data.get("user_prompt", "")).strip()
+        model = str(data.get("model", "gpt-5.6-luna")).strip()
+        reasoning = str(data.get("reasoning", "xhigh")).strip()
+        if not user_prompt:
+            return web.json_response({"error": "请先输入视频需求"}, status=400)
+        if len(user_prompt) > 30_000 or not model or len(model) > 200:
+            return web.json_response({"error": "Prompt 或模型名称过长"}, status=400)
+        if reasoning not in {"none", "low", "medium", "high", "xhigh"}:
+            return web.json_response({"error": "思考强度无效"}, status=400)
+        try:
+            manifest = _optimizer_manifest(data, user)
+            output = await optimize_prompt(
+                user_prompt=user_prompt,
+                reference_manifest=manifest,
+                model=model,
+                reasoning_effort=reasoning,
+                enable_optimizer=True,
+                api_mode="auto",
+                timeout_seconds=180,
+            )
+            optimized = str(output[0]).strip()
+            if not optimized:
+                raise RuntimeError("Prompt provider 没有返回文本")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=502)
+        return web.json_response({"optimized_prompt": optimized})
 
     @routes.get("/h3_easy/api/estimate")
     async def estimate(request):

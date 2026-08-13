@@ -6,7 +6,7 @@
 
 - 多参考素材：最多 9 张图片、3 个视频、3 个音频，总数不超过 12 个；
 - 首尾帧：首帧必选、尾帧可选，使用 H3 FL2VA 模型生成自然衔接；
-- OpenAI-compatible 大模型自动优化 Prompt，可切换模型和思考强度；
+- OpenAI-compatible 大模型自动优化 Prompt，可切换模型和思考强度，并在任务卡查看/复制模型实际使用的 Prompt；
 - 快速、均衡、原生高画质三档分辨率，2–30 秒时长和 4–16 步采样；
 - 多任务全局排队、队位与等待预估、实时/最终耗时、取消、历史恢复、复用设置、成片预览与下载；
 - 局域网账号、自助注册、管理员视图和按用户隔离的素材、任务、Prompt 与视频。
@@ -50,6 +50,10 @@
 参考素材模式的优化规则依据 MiniMax 官方 [Full-Reference Mode Rewrite Output Format Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)，会把“第一张图”“第二个视频”等自然描述转换成模型需要的引用标记。
 
 首尾帧模式使用独立规则：图片通过 `first_frame` / `last_frame` 原生输入传入，不会在 Prompt 中错误生成 `<Picture>` 标签。
+
+默认提交流程会先完成 AI 润色，再把最终 Prompt 与任务一起持久化，因此任务一进入队列就可以在任务卡中点击“查看 AI 润色 Prompt”或复制，不需要等视频生成结束。
+
+少数熟悉 H3 格式的用户可以展开输入区下方的“Prompt 高级输入”，勾选“跳过 AI 润色”，直接填写模型最终使用的原始 Prompt。多参考模式必须使用素材卡片对应的 `<Picture N>`、`<Video N>`、`<Audio N>` 标签；首尾帧模式的图片通过专用输入传入，不应写这些标签。手动模式会忽略 Prompt 模型和思考强度，但仍会保存、展示和复用实际 Prompt。
 
 当前服务端默认配置：
 

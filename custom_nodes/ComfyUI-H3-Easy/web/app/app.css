@@ -202,6 +202,25 @@ button:disabled { cursor: not-allowed; opacity: .52; }
 .preset-row button { padding: 6px 9px; color: var(--muted); font-size: 10px; }
 .preset-row button:hover { color: var(--text); }
 
+.prompt-advanced { margin-top: 12px; border: 1px solid rgba(124,108,255,.16); border-radius: 11px; background: rgba(15,18,25,.52); }
+.prompt-advanced summary { display: flex; min-height: 38px; align-items: center; gap: 8px; padding: 0 11px; color: #bfc4d0; cursor: pointer; font-size: 10px; list-style: none; }
+.prompt-advanced summary::-webkit-details-marker { display: none; }
+.prompt-advanced summary::before { color: #8177ee; content: "＋"; }
+.prompt-advanced[open] summary::before { content: "−"; }
+.prompt-advanced summary small { margin-left: auto; color: var(--muted-2); font-size: 9px; }
+.prompt-advanced-body { display: grid; gap: 11px; padding: 0 11px 12px; border-top: 1px solid var(--line); }
+.prompt-advanced-body > p { margin: 10px 0 0; color: var(--muted); font-size: 9px; line-height: 1.65; }
+.manual-prompt-toggle { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: #0d1016; cursor: pointer; }
+.manual-prompt-toggle input { width: 14px; height: 14px; accent-color: var(--accent); }
+.manual-prompt-toggle span, .manual-prompt-toggle strong, .manual-prompt-toggle small { display: block; }
+.manual-prompt-toggle strong { margin-bottom: 2px; color: #dce0ea; font-size: 10px; }
+.manual-prompt-toggle small { color: var(--muted-2); font-size: 9px; }
+.manual-prompt-field[hidden] { display: none; }
+.manual-prompt-field > span { display: block; margin-bottom: 6px; color: var(--muted); font-size: 10px; }
+.manual-prompt-field textarea { width: 100%; min-height: 180px; resize: vertical; padding: 10px 11px; border: 1px solid var(--line); border-radius: 9px; outline: 0; background: #090c11; color: var(--text); font: 10px/1.65 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.manual-prompt-field textarea:focus { border-color: #675ee0; }
+.manual-prompt-field small { display: block; margin-top: 6px; color: var(--muted-2); font-size: 9px; line-height: 1.55; }
+
 .advanced-panel { margin-top: 16px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .advanced-panel summary { display: flex; min-height: 46px; align-items: center; justify-content: space-between; gap: 15px; color: #d6dae5; cursor: pointer; font-size: 12px; list-style: none; }
 .advanced-panel summary::-webkit-details-marker { display: none; }

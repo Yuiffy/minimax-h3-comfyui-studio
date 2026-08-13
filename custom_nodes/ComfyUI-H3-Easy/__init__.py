@@ -108,9 +108,6 @@ Requirements:
 
 FIRST_LAST_MANIFEST_PREFIX = "MODE: first_last"
 
-register_h3_auth(PromptServer.instance)
-
-
 def _kind_from_filename(filename: str) -> str | None:
     suffix = Path(filename).suffix.lower()
     if suffix in IMAGE_EXTENSIONS:
@@ -487,6 +484,9 @@ class H3OpenAICompatiblePromptOptimizer(io.ComfyNode):
         except Exception as exc:
             failures.append(str(exc))
             raise RuntimeError("Prompt provider 调用失败：\n" + "\n---\n".join(failures)) from exc
+
+
+register_h3_auth(PromptServer.instance, H3OpenAICompatiblePromptOptimizer.execute)
 
 
 class H3EasyReferenceToVideo(io.ComfyNode):

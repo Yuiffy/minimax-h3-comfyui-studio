@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d12">
   <title>H3 创作台</title>
-  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260813-1">
+  <link rel="stylesheet" href="/extensions/ComfyUI-H3-Easy/app/app.css?v=20260813-2">
 </head>
 <body>
   <header class="topbar">
@@ -105,6 +105,22 @@
         <button type="button" data-prompt-preset="参考第一个视频的镜头运动和节奏，但使用第一张图中的角色与场景。保持身份、材质和光线连续。">参考运镜</button>
         <button type="button" data-prompt-preset="让第一张图作为开场构图，角色缓慢醒来并观察周围。画面电影感，动作克制，生成同步环境声。">电影感开场</button>
       </div>
+
+      <details class="prompt-advanced" id="prompt-advanced">
+        <summary><span>Prompt 高级输入</span><small>少数熟悉 H3 格式的用户使用</small></summary>
+        <div class="prompt-advanced-body">
+          <p>默认会把上方需求交给 AI 按 MiniMax H3 教程润色，任务提交后可在任务卡中查看模型实际使用的完整 Prompt。</p>
+          <label class="manual-prompt-toggle">
+            <input id="manual-prompt-toggle" type="checkbox">
+            <span><strong>跳过 AI 润色</strong><small>直接把下面的内容作为 H3 最终 Prompt</small></span>
+          </label>
+          <label class="manual-prompt-field" id="manual-prompt-field" hidden>
+            <span>H3 原始 Prompt</span>
+            <textarea id="manual-prompt-input" rows="10" maxlength="30000" disabled placeholder="粘贴或编写模型最终使用的 H3 Prompt。参考素材模式请使用素材卡片上的 <Picture 1> / <Video 1> / <Audio 1>；首尾帧模式不要写这些引用标签。"></textarea>
+            <small id="manual-prompt-help">此模式不会调用大模型，Prompt 模型和思考强度设置将被忽略。</small>
+          </label>
+        </div>
+      </details>
 
       <details class="advanced-panel">
         <summary>生成设置 <span>可选原生高画质与最长 30 秒</span></summary>
@@ -262,6 +278,6 @@
     </form>
     <div class="admin-users" id="admin-users"></div>
   </dialog>
-  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260813-1" defer></script>
+  <script src="/extensions/ComfyUI-H3-Easy/app/app.js?v=20260813-2" defer></script>
 </body>
 </html>

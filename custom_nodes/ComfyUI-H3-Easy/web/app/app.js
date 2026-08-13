@@ -138,6 +138,10 @@
     prompt: document.querySelector("#prompt-input"),
     promptHelp: document.querySelector("#prompt-help-text"),
     promptCount: document.querySelector("#prompt-count"),
+    manualPromptToggle: document.querySelector("#manual-prompt-toggle"),
+    manualPromptField: document.querySelector("#manual-prompt-field"),
+    manualPrompt: document.querySelector("#manual-prompt-input"),
+    manualPromptHelp: document.querySelector("#manual-prompt-help"),
     aspect: document.querySelector("#aspect-input"),
     quality: document.querySelector("#quality-input"),
     duration: document.querySelector("#duration-input"),
@@ -193,6 +197,8 @@
     state.attachments = [];
     state.frames = { first: null, last: null };
     elements.prompt.value = "";
+    elements.manualPrompt.value = "";
+    setManualPromptEnabled(false);
     renderAttachments();
     renderFrames();
     renderJobs();
@@ -562,6 +568,9 @@
     elements.composerDescription.textContent = copy.description;
     elements.prompt.placeholder = copy.placeholder;
     elements.promptHelp.innerHTML = copy.help;
+    elements.manualPromptHelp.textContent = isReference
+      ? "此模式不会调用大模型。请使用素材卡片上的 <Picture N> / <Video N> / <Audio N> 精确标签。"
+      : "此模式不会调用大模型。首尾帧通过专用输入传入，请勿编写 <Picture> / <Video> / <Audio> 标签。";
     document.querySelectorAll("[data-prompt-preset]").forEach((button, index) => {
       const preset = copy.presets[index];
       if (!preset) return;
@@ -687,7 +696,7 @@
     };
   }
 
-  function buildReferenceWorkflow(userPrompt, attachments, settings, promptId) {
+  function buildReferenceWorkflow(finalPrompt, attachments, settings, promptId) {
     return {
       "1": { class_type: "UNETLoader", inputs: { unet_name: "minimax_h3_ref2va_pruned_int8_convrot.safetensors", weight_dtype: "default" } },
       "2": { class_type: "CLIPLoader", inputs: { clip_name: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", type: "minimax", device: "default" } },
@@ -695,11 +704,11 @@
       "4": { class_type: "VAELoader", inputs: { vae_name: "minimax_h3_audio_vae_fp32.safetensors" } },
       "5": { class_type: "H3EasyReferenceMedia", inputs: { files_json: JSON.stringify(attachments) } },
       "6": { class_type: "H3OpenAICompatiblePromptOptimizer", inputs: {
-        user_prompt: userPrompt,
+        user_prompt: finalPrompt,
         reference_manifest: ["5", 1],
         model: settings.model,
         reasoning_effort: settings.reasoning,
-        enable_optimizer: true,
+        enable_optimizer: false,
         api_mode: "auto",
         timeout_seconds: 180,
       } },
@@ -719,7 +728,7 @@
     };
   }
 
-  function buildFirstLastWorkflow(userPrompt, frames, settings, promptId) {
+  function buildFirstLastWorkflow(finalPrompt, frames, settings, promptId) {
     const frameManifest = [
       "MODE: first_last",
       "first_frame: supplied through the dedicated first_frame model input",
@@ -743,11 +752,11 @@
       "4": { class_type: "VAELoader", inputs: { vae_name: "minimax_h3_audio_vae_fp32.safetensors" } },
       "5": { class_type: "LoadImage", inputs: { image: frames.first.name } },
       "6": { class_type: "H3OpenAICompatiblePromptOptimizer", inputs: {
-        user_prompt: userPrompt,
+        user_prompt: finalPrompt,
         reference_manifest: frameManifest,
         model: settings.model,
         reasoning_effort: settings.reasoning,
-        enable_optimizer: true,
+        enable_optimizer: false,
         api_mode: "auto",
         timeout_seconds: 180,
       } },
@@ -765,10 +774,10 @@
     };
   }
 
-  function buildWorkflow(mode, userPrompt, attachments, frames, settings, promptId) {
+  function buildWorkflow(mode, finalPrompt, attachments, frames, settings, promptId) {
     return mode === "first_last"
-      ? buildFirstLastWorkflow(userPrompt, frames, settings, promptId)
-      : buildReferenceWorkflow(userPrompt, attachments, settings, promptId);
+      ? buildFirstLastWorkflow(finalPrompt, frames, settings, promptId)
+      : buildReferenceWorkflow(finalPrompt, attachments, settings, promptId);
   }
 
   function saveLocalJobs() {
@@ -779,11 +788,45 @@
     localStorage.removeItem(STORAGE_KEY);
   }
 
+  function setManualPromptEnabled(enabled) {
+    elements.manualPromptToggle.checked = Boolean(enabled);
+    elements.manualPromptField.hidden = !enabled;
+    elements.manualPrompt.disabled = !enabled;
+    if (enabled) elements.manualPrompt.focus();
+  }
+
+  async function optimizePrompt(userPrompt, attachments, frames, settings) {
+    const response = await apiFetch("/h3_easy/api/optimize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: state.mode,
+        user_prompt: userPrompt,
+        attachments,
+        frames,
+        model: settings.model,
+        reasoning: settings.reasoning,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "AI Prompt 润色失败");
+    if (!data.optimized_prompt?.trim()) throw new Error("AI 没有返回润色后的 Prompt");
+    return data.optimized_prompt.trim();
+  }
+
   async function submitJob() {
     const userPrompt = elements.prompt.value.trim();
-    if (!userPrompt) {
+    const manualPrompt = elements.manualPrompt.value.trim();
+    const manualMode = elements.manualPromptToggle.checked;
+    if (!manualMode && !userPrompt) {
       showToast("请先描述你想生成的视频", true);
       elements.prompt.focus();
+      return;
+    }
+    if (manualMode && !manualPrompt) {
+      showToast("请在 Prompt 高级输入中填写 H3 原始 Prompt", true);
+      document.querySelector("#prompt-advanced").open = true;
+      elements.manualPrompt.focus();
       return;
     }
     if (state.uploadCount > 0 || state.attachments.some((item) => item.uploading) || Object.values(state.frames).some((item) => item?.uploading)) {
@@ -795,26 +838,38 @@
       document.querySelector('[data-frame-slot="first"]').scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
+    if (state.mode === "reference" && state.attachments.length === 0) {
+      showToast("参考素材模式请至少添加一个素材", true);
+      elements.dropzone.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
 
     const promptId = makeId();
     const attachments = serializableAttachments();
     const frames = serializableFrames();
     const settings = currentSettings();
-    const meta = {
-      kind: "h3_easy_studio",
-      version: 3,
-      created_at: Date.now(),
-      mode: state.mode,
-      prompt: userPrompt,
-      attachments,
-      frames,
-      settings,
-    };
-    const workflow = buildWorkflow(state.mode, userPrompt, attachments, frames, settings, promptId);
     elements.submit.disabled = true;
-    elements.submit.querySelector("span").textContent = "正在提交…";
+    elements.submit.querySelector("span").textContent = manualMode ? "正在提交…" : "AI 润色中…";
 
     try {
+      const finalPrompt = manualMode ? manualPrompt : await optimizePrompt(userPrompt, attachments, frames, settings);
+      elements.submit.querySelector("span").textContent = "正在加入队列…";
+      const displayPrompt = userPrompt || finalPrompt;
+      const meta = {
+        kind: "h3_easy_studio",
+        version: 4,
+        created_at: Date.now(),
+        mode: state.mode,
+        prompt: displayPrompt,
+        userPrompt,
+        promptMode: manualMode ? "manual" : "ai",
+        rawPrompt: manualMode ? finalPrompt : "",
+        optimizedPrompt: finalPrompt,
+        attachments,
+        frames,
+        settings,
+      };
+      const workflow = buildWorkflow(state.mode, finalPrompt, attachments, frames, settings, promptId);
       const response = await apiFetch("/h3_easy/api/prompt", {
         method: "POST",
         headers: { "Content-Type": "application/json", "Comfy-Usage-Source": "H3 Easy Studio" },
@@ -834,7 +889,11 @@
         id: promptId,
         createdAt: meta.created_at,
         mode: state.mode,
-        prompt: userPrompt,
+        prompt: displayPrompt,
+        userPrompt,
+        promptMode: meta.promptMode,
+        rawPrompt: meta.rawPrompt,
+        optimizedPrompt: finalPrompt,
         attachments,
         frames,
         settings,
@@ -850,6 +909,8 @@
       renderJobs();
       showToast("任务已加入队列，可以继续创建下一个");
       elements.prompt.value = "";
+      elements.manualPrompt.value = "";
+      setManualPromptEnabled(false);
       if (state.mode === "reference") state.attachments = [];
       else state.frames = { first: null, last: null };
       renderAttachments();
@@ -1047,8 +1108,11 @@
   }
 
   function restoreJob(job) {
-    elements.prompt.value = job.prompt || "";
+    elements.prompt.value = job.userPrompt ?? job.prompt ?? "";
     setMode(job.mode || "reference");
+    const manualMode = job.promptMode === "manual";
+    elements.manualPrompt.value = manualMode ? (job.rawPrompt || job.optimizedPrompt || "") : "";
+    setManualPromptEnabled(manualMode);
     state.attachments = (job.attachments || []).map((item) => ({ ...item, localId: makeId(), uploading: false }));
     state.frames = {
       first: job.frames?.first ? { ...job.frames.first, localId: makeId(), uploading: false } : null,
@@ -1075,7 +1139,7 @@
     updatePromptCount();
     scheduleDraftEstimate();
     document.querySelector(".composer-panel").scrollIntoView({ behavior: "smooth", block: "start" });
-    elements.prompt.focus();
+    (manualMode ? elements.manualPrompt : elements.prompt).focus();
     showToast("任务内容已放回输入区，可以修改后再次提交");
   }
 
@@ -1128,6 +1192,7 @@
     const metaValues = [
       ...(state.user?.role === "admin" && job.owner?.username ? [`用户：${job.owner.display_name || job.owner.username}`] : []),
       isFirstLast ? "首尾帧" : "参考素材",
+      job.promptMode === "manual" ? "手动 H3 Prompt" : "AI 润色",
       isFirstLast
         ? (job.frames?.last ? "首帧 + 尾帧" : "仅首帧")
         : `${(job.attachments || []).length} 个素材`,
@@ -1212,9 +1277,17 @@
       actions.append(download);
     }
     if (job.optimizedPrompt) {
-      actions.append(taskButton("复制中间 Prompt", "", async () => {
+      const promptKind = job.promptMode === "manual" ? "手动 Prompt" : "AI 润色 Prompt";
+      actions.append(taskButton(`查看${promptKind}`, "", () => {
+        const details = card.querySelector(".job-details");
+        if (details) {
+          details.open = true;
+          details.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }));
+      actions.append(taskButton(`复制${promptKind}`, "", async () => {
         await copyText(job.optimizedPrompt);
-        showToast("中间 Prompt 已复制");
+        showToast(`${promptKind} 已复制`);
       }));
     }
     if (["pending", "running"].includes(job.status)) {
@@ -1226,7 +1299,9 @@
       const details = document.createElement("details");
       details.className = "job-details";
       const summary = document.createElement("summary");
-      summary.textContent = "查看大模型优化后的完整 Prompt";
+      summary.textContent = job.promptMode === "manual"
+        ? "模型实际使用的手动 H3 Prompt"
+        : "AI 润色后的完整 Prompt（模型实际使用）";
       const value = document.createElement("pre");
       value.className = "optimized-prompt";
       value.textContent = job.optimizedPrompt;
@@ -1464,6 +1539,7 @@
       }
     });
     elements.prompt.addEventListener("input", updatePromptCount);
+    elements.manualPromptToggle.addEventListener("change", () => setManualPromptEnabled(elements.manualPromptToggle.checked));
     document.querySelectorAll("[data-prompt-preset]").forEach((button) => button.addEventListener("click", () => {
       elements.prompt.value = button.dataset.promptPreset || "";
       updatePromptCount();
@@ -1494,6 +1570,7 @@
     setMode(state.mode);
     renderAttachments();
     renderFrames();
+    setManualPromptEnabled(false);
     renderJobs();
     updatePromptCount();
     if (await initializeSession()) connectSocket();
