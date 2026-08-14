@@ -94,6 +94,8 @@ _db_lock = threading.RLock()
 _login_attempts: dict[str, list[float]] = {}
 _register_attempts: dict[str, list[float]] = {}
 _optimize_attempts: dict[str, list[float]] = {}
+_optimization_tasks: dict[str, asyncio.Task] = {}
+_optimization_lock: asyncio.Lock | None = None
 _registered = False
 
 
@@ -155,6 +157,7 @@ def _initialize_database() -> None:
                 job_json TEXT NOT NULL,
                 status TEXT NOT NULL,
                 result_json TEXT,
+                submission_json TEXT,
                 updated_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS jobs_owner_created_idx ON jobs(owner_user_id, created_at DESC);
@@ -166,6 +169,7 @@ def _initialize_database() -> None:
             ("started_at", "started_at INTEGER"),
             ("finished_at", "finished_at INTEGER"),
             ("cancel_requested_at", "cancel_requested_at INTEGER"),
+            ("submission_json", "submission_json TEXT"),
         ):
             if column not in job_columns:
                 connection.execute(f"ALTER TABLE jobs ADD COLUMN {definition}")
@@ -784,13 +788,174 @@ def _queue_metrics(
     return metrics, ahead, cursor_ms
 
 
-def _insert_job(prompt_id: str, owner_id: int, meta: dict[str, Any], status: str = "pending") -> None:
+def _insert_job(
+    prompt_id: str,
+    owner_id: int,
+    meta: dict[str, Any],
+    status: str = "pending",
+    submission: dict[str, Any] | None = None,
+) -> None:
     now = _now_ms()
     with _db_lock, _connect() as connection:
         connection.execute(
-            "INSERT OR IGNORE INTO jobs(prompt_id, owner_user_id, created_at, job_json, status, result_json, updated_at) VALUES(?,?,?,?,?,?,?)",
-            (prompt_id, owner_id, int(meta.get("created_at") or now), json.dumps(meta, ensure_ascii=False), status, None, now),
+            "INSERT OR IGNORE INTO jobs(prompt_id, owner_user_id, created_at, job_json, status, result_json, submission_json, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                prompt_id,
+                owner_id,
+                int(meta.get("created_at") or now),
+                json.dumps(meta, ensure_ascii=False),
+                status,
+                None,
+                json.dumps(submission, ensure_ascii=False) if submission else None,
+                now,
+            ),
         )
+
+
+def _optimization_job_row(prompt_id: str) -> sqlite3.Row | None:
+    with _db_lock, _connect() as connection:
+        return connection.execute(
+            "SELECT prompt_id, owner_user_id, created_at, job_json, status, submission_json FROM jobs WHERE prompt_id = ?",
+            (prompt_id,),
+        ).fetchone()
+
+
+def _finish_optimization_task(prompt_id: str, task: asyncio.Task) -> None:
+    if _optimization_tasks.get(prompt_id) is task:
+        _optimization_tasks.pop(prompt_id, None)
+
+
+def _mark_optimization_failed(prompt_id: str, message: str) -> None:
+    now = _now_ms()
+    with _db_lock, _connect() as connection:
+        row = connection.execute("SELECT status, job_json, created_at FROM jobs WHERE prompt_id = ?", (prompt_id,)).fetchone()
+        if row is None or str(row["status"]) != "optimizing":
+            return
+        meta = json.loads(row["job_json"])
+        meta["optimizationFinishedAt"] = now
+        meta["optimizationElapsedMs"] = max(0, now - int(row["created_at"]))
+        connection.execute(
+            "UPDATE jobs SET job_json = ?, status = 'failed', result_json = ?, submission_json = NULL, finished_at = ?, updated_at = ? WHERE prompt_id = ?",
+            (
+                json.dumps(meta, ensure_ascii=False),
+                json.dumps({"error": message, "cancelled": False}, ensure_ascii=False),
+                now,
+                now,
+                prompt_id,
+            ),
+        )
+
+
+async def _run_prompt_optimization(server, prompt_id: str, optimize_prompt) -> None:
+    global _optimization_lock
+    try:
+        if _optimization_lock is None:
+            _optimization_lock = asyncio.Lock()
+        async with _optimization_lock:
+            row = _optimization_job_row(prompt_id)
+            if row is None or str(row["status"]) != "optimizing" or not row["submission_json"]:
+                return
+            submission = json.loads(row["submission_json"])
+            workflow = submission.get("workflow")
+            optimizer = submission.get("optimizer") or {}
+            meta = json.loads(row["job_json"])
+            with _db_lock, _connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET result_json = ?, updated_at = ? WHERE prompt_id = ? AND status = 'optimizing'",
+                    (json.dumps({"optimizationStage": "AI 润色中"}, ensure_ascii=False), _now_ms(), prompt_id),
+                )
+
+            output = await optimize_prompt(
+                user_prompt=str(optimizer.get("user_prompt", "")),
+                reference_manifest=str(optimizer.get("reference_manifest", "")),
+                model=str(optimizer.get("model", "gpt-5.6-luna")),
+                reasoning_effort=str(optimizer.get("reasoning", "xhigh")),
+                enable_optimizer=True,
+                api_mode="auto",
+                timeout_seconds=180,
+            )
+            optimized = str(output[0]).strip()
+            if not optimized:
+                raise RuntimeError("Prompt provider 没有返回文本")
+
+            row = _optimization_job_row(prompt_id)
+            if row is None or str(row["status"]) != "optimizing":
+                return
+            if not isinstance(workflow, dict):
+                raise ValueError("待提交工作流结构无效")
+            prompt_nodes = [
+                node for node in workflow.values()
+                if isinstance(node, dict) and node.get("class_type") == "H3OpenAICompatiblePromptOptimizer"
+            ]
+            if len(prompt_nodes) != 1:
+                raise ValueError("待提交工作流缺少唯一 Prompt 节点")
+            prompt_nodes[0].setdefault("inputs", {})["user_prompt"] = optimized
+            prompt_nodes[0]["inputs"]["enable_optimizer"] = False
+            finished = _now_ms()
+            meta["optimizedPrompt"] = optimized
+            meta["optimizationFinishedAt"] = finished
+            meta["optimizationElapsedMs"] = max(0, finished - int(row["created_at"]))
+            extra_data = {"h3_easy_app": meta, "create_time": int(meta.get("created_at") or finished)}
+
+            server.node_replace_manager.apply_replacements(workflow)
+            valid = await execution.validate_prompt(prompt_id, workflow, None)
+            if not valid[0]:
+                details = valid[1] or "润色后的工作流校验失败"
+                raise ValueError(str(details))
+
+            row = _optimization_job_row(prompt_id)
+            if row is None or str(row["status"]) != "optimizing":
+                return
+            number = server.number
+            server.number += 1
+            with _db_lock, _connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET job_json = ?, status = 'pending', result_json = ?, submission_json = NULL, updated_at = ? WHERE prompt_id = ? AND status = 'optimizing'",
+                    (
+                        json.dumps(meta, ensure_ascii=False),
+                        json.dumps({"optimizationElapsedMs": meta["optimizationElapsedMs"]}, ensure_ascii=False),
+                        finished,
+                        prompt_id,
+                    ),
+                )
+            try:
+                server.prompt_queue.put((number, prompt_id, workflow, extra_data, valid[2], {}))
+            except Exception as exc:
+                failed_at = _now_ms()
+                with _db_lock, _connect() as connection:
+                    connection.execute(
+                        "UPDATE jobs SET status = 'failed', result_json = ?, finished_at = ?, updated_at = ? WHERE prompt_id = ? AND status = 'pending'",
+                        (
+                            json.dumps({"error": f"加入 ComfyUI 队列失败：{exc}", "cancelled": False}, ensure_ascii=False),
+                            failed_at,
+                            failed_at,
+                            prompt_id,
+                        ),
+                    )
+                raise
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        _mark_optimization_failed(prompt_id, f"AI Prompt 润色失败：{exc}")
+
+
+def _schedule_prompt_optimization(server, prompt_id: str, optimize_prompt) -> None:
+    if optimize_prompt is None or prompt_id in _optimization_tasks:
+        return
+    task = asyncio.create_task(_run_prompt_optimization(server, prompt_id, optimize_prompt))
+    _optimization_tasks[prompt_id] = task
+    task.add_done_callback(lambda done, job_id=prompt_id: _finish_optimization_task(job_id, done))
+
+
+def _resume_prompt_optimizations(server, optimize_prompt) -> None:
+    if optimize_prompt is None:
+        return
+    with _db_lock, _connect() as connection:
+        rows = connection.execute(
+            "SELECT prompt_id FROM jobs WHERE status = 'optimizing' AND submission_json IS NOT NULL ORDER BY created_at"
+        ).fetchall()
+    for row in rows:
+        _schedule_prompt_optimization(server, str(row["prompt_id"]), optimize_prompt)
 
 
 def _import_legacy_jobs(server, admin_id: int) -> None:
@@ -811,6 +976,9 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
     if user["role"] == "admin":
         _import_legacy_jobs(server, int(user["id"]))
     with _db_lock, _connect() as connection:
+        optimizing_rows = connection.execute(
+            "SELECT prompt_id FROM jobs WHERE status = 'optimizing' ORDER BY created_at, prompt_id"
+        ).fetchall()
         if user["role"] == "admin":
             rows = connection.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100").fetchall()
         else:
@@ -825,6 +993,7 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
     samples = _timing_samples(history)
     queue_metrics, queue_remaining, queue_wait_ms = _queue_metrics(running_rows, pending_rows, history, samples)
     now = _now_ms()
+    optimizing_order = {str(row["prompt_id"]): index for index, row in enumerate(optimizing_rows)}
     jobs: list[dict[str, Any]] = []
     for row in rows:
         prompt_id = str(row["prompt_id"])
@@ -842,7 +1011,10 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
         )
         is_upscale = str(meta.get("mode") or "") == "upscale"
         metrics = queue_metrics.get(prompt_id, {})
-        if prompt_id in running:
+        if status == "optimizing":
+            stage = str(result.get("optimizationStage") or "等待 AI 润色")
+            progress = 2
+        elif prompt_id in running:
             if started_at is None:
                 started_at = now
             status = "cancelling" if cancel_requested_at else "running"
@@ -854,7 +1026,8 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
             ahead = int(metrics.get("queueAhead", 0))
             status, stage, progress = "pending", (f"前方 {ahead} 个任务" if ahead else "即将开始"), 0
         elif prompt_id in history:
-            result = {**saved_result, **_history_result(history[prompt_id])}
+            history_result = _history_result(history[prompt_id])
+            result = {**saved_result, **{key: value for key, value in history_result.items() if value is not None}}
             started_at = result.get("startedAt") or started_at
             finished_at = result.get("finishedAt") or finished_at
             if result.get("cancelled"):
@@ -869,7 +1042,7 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
         elif status == "completed":
             stage, progress = ("高清化完成" if is_upscale else "生成完成"), 100
         elif status == "failed":
-            stage = "执行失败"
+            stage = "AI 润色失败" if meta.get("optimizationFinishedAt") and not meta.get("optimizedPrompt") else "执行失败"
         elif status in {"pending", "running", "cancelling"}:
             status, stage = "failed", "任务已中断"
             result = {**result, "error": "服务重启时任务未完成"}
@@ -910,6 +1083,7 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
                 "estimatedWaitMs": int(metrics.get("estimatedWaitMs", 0)),
                 "queueAhead": int(metrics.get("queueAhead", 0)),
                 "queuePosition": int(metrics.get("queuePosition", 0)),
+                "optimizerAhead": int(optimizing_order.get(prompt_id, 0)) if status == "optimizing" else 0,
                 "estimateSamples": estimate_samples,
             }
         )
@@ -924,7 +1098,8 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
             job["owner"].update(names.get(job["owner"]["id"], {}))
     return {
         "jobs": jobs,
-        "queue_remaining": queue_remaining,
+        "queue_remaining": queue_remaining + len(optimizing_rows),
+        "optimization_remaining": len(optimizing_rows),
         "queue_wait_ms": queue_wait_ms,
         "estimate_samples": len(samples),
     }
@@ -1148,22 +1323,79 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
         server.prompt_queue.put((number, prompt_id, workflow, extra_data, valid[2], {}))
         return web.json_response({"prompt_id": prompt_id, "number": number, "node_errors": valid[3]})
 
+    @routes.post("/h3_easy/api/submit")
+    async def submit_with_optimization(request):
+        user = _request_user(request)
+        _require_csrf(request, user)
+        _rate_limit_optimize(request)
+        if optimize_prompt is None:
+            return web.json_response({"error": "Prompt 润色服务尚未加载"}, status=503)
+        data = await request.json()
+        workflow = data.get("prompt")
+        meta = ((data.get("extra_data") or {}).get("h3_easy_app") or {})
+        if not isinstance(meta, dict) or meta.get("kind") != "h3_easy_studio":
+            return web.json_response({"error": "缺少 H3 任务信息"}, status=400)
+        if str(meta.get("promptMode") or "ai") != "ai":
+            return web.json_response({"error": "手动 Prompt 请使用直接提交接口"}, status=400)
+        try:
+            _validate_workflow_access(workflow, meta, user)
+            prompt_id = str(uuid.UUID(str(data.get("prompt_id") or uuid.uuid4())))
+            user_prompt = str(meta.get("userPrompt") or meta.get("prompt") or "").strip()
+            settings = meta.get("settings") or {}
+            model = str(settings.get("model") or "gpt-5.6-luna").strip()
+            reasoning = str(settings.get("reasoning") or "xhigh").strip()
+            if not user_prompt or len(user_prompt) > 30_000 or not model or len(model) > 200:
+                raise ValueError("Prompt 或模型名称无效")
+            if reasoning not in {"none", "low", "medium", "high", "xhigh"}:
+                raise ValueError("思考强度无效")
+            manifest = _optimizer_manifest(meta, user)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        created_at = int(meta.get("created_at") or _now_ms())
+        meta = {
+            **meta,
+            "version": 6,
+            "created_at": created_at,
+            "owner_user_id": user["id"],
+            "owner_username": user["username"],
+            "promptMode": "ai",
+            "optimizedPrompt": "",
+            "optimizationStartedAt": created_at,
+        }
+        submission = {
+            "workflow": workflow,
+            "optimizer": {
+                "user_prompt": user_prompt,
+                "reference_manifest": manifest,
+                "model": model,
+                "reasoning": reasoning,
+            },
+        }
+        _insert_job(prompt_id, int(user["id"]), meta, status="optimizing", submission=submission)
+        _schedule_prompt_optimization(server, prompt_id, optimize_prompt)
+        return web.json_response({"prompt_id": prompt_id, "status": "optimizing", "stage": "等待 AI 润色"})
+
     @routes.get("/h3_easy/api/queue")
     async def queue(request):
         user = _request_user(request)
+        _resume_prompt_optimizations(server, optimize_prompt)
         data = _list_jobs(server, user)
         return web.json_response(
             {
                 "queue_remaining": data["queue_remaining"],
+                "optimization_remaining": data["optimization_remaining"],
                 "queue_wait_ms": data["queue_wait_ms"],
                 "running": [job["id"] for job in data["jobs"] if job["status"] == "running"],
                 "pending": [job["id"] for job in data["jobs"] if job["status"] == "pending"],
+                "optimizing": [job["id"] for job in data["jobs"] if job["status"] == "optimizing"],
             }
         )
 
     @routes.get("/h3_easy/api/history")
     async def history(request):
         user = _request_user(request)
+        _resume_prompt_optimizations(server, optimize_prompt)
         data = _list_jobs(server, user)
         return web.json_response(
             {job["id"]: job for job in data["jobs"] if job["status"] in {"completed", "failed"}}
@@ -1172,6 +1404,7 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
     @routes.get("/h3_easy/api/history/{prompt_id}")
     async def history_item(request):
         user = _request_user(request)
+        _resume_prompt_optimizations(server, optimize_prompt)
         prompt_id = request.match_info["prompt_id"]
         if not _can_access_job(prompt_id, user):
             raise web.HTTPForbidden(text="无权访问这个任务")
@@ -1182,6 +1415,7 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
     @routes.get("/h3_easy/api/jobs")
     async def jobs(request):
         user = _request_user(request)
+        _resume_prompt_optimizations(server, optimize_prompt)
         return web.json_response(_list_jobs(server, user))
 
     @routes.post("/h3_easy/api/jobs/{prompt_id}/upscale")
@@ -1288,6 +1522,21 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
         prompt_id = request.match_info["prompt_id"]
         if not _can_access_job(prompt_id, user):
             raise web.HTTPForbidden(text="无权取消这个任务")
+        with _db_lock, _connect() as connection:
+            optimizing_row = connection.execute(
+                "SELECT status FROM jobs WHERE prompt_id = ?", (prompt_id,)
+            ).fetchone()
+        if optimizing_row and str(optimizing_row["status"]) == "optimizing":
+            now = _now_ms()
+            with _db_lock, _connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET status = 'cancelled', result_json = ?, submission_json = NULL, finished_at = ?, cancel_requested_at = ?, updated_at = ? WHERE prompt_id = ? AND status = 'optimizing'",
+                    (json.dumps({"error": "", "cancelled": True}, ensure_ascii=False), now, now, now, prompt_id),
+                )
+            # urllib runs in a worker thread and cannot be safely force-cancelled.
+            # The persisted state prevents this job from entering the GPU queue;
+            # keeping the coroutine alive also preserves one-at-a-time optimization.
+            return web.json_response({"ok": True, "state": "cancelled"})
         running, pending = server.prompt_queue.get_current_queue()
         if any(str(row[1]) == prompt_id for row in running):
             now = _now_ms()

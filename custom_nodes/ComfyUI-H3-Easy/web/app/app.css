@@ -268,6 +268,7 @@ button:disabled { cursor: not-allowed; opacity: .52; }
 .job-status { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 999px; background: #242a38; color: #b4bac8; font-size: 9px; font-weight: 700; }
 .job-status::before { width: 6px; height: 6px; border-radius: 50%; background: currentColor; content: ""; }
 .job-status.running { background: rgba(82,212,154,.1); color: var(--success); }
+.job-status.optimizing { background: rgba(124,108,255,.12); color: #9d92ff; }
 .job-status.pending { background: rgba(240,180,92,.1); color: var(--warning); }
 .job-status.completed { background: rgba(79,196,255,.09); color: var(--accent-2); }
 .job-status.failed { background: rgba(255,109,122,.1); color: var(--danger); }

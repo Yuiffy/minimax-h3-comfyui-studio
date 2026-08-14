@@ -198,6 +198,7 @@
     estimateTimer: null,
     jobCards: new Map(),
     upscaleSourceJob: null,
+    optimizerCount: 0,
   };
 
   async function apiFetch(url, options = {}) {
@@ -854,25 +855,6 @@
     if (enabled) elements.manualPrompt.focus();
   }
 
-  async function optimizePrompt(userPrompt, attachments, frames, settings) {
-    const response = await apiFetch("/h3_easy/api/optimize", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mode: state.mode,
-        user_prompt: userPrompt,
-        attachments,
-        frames,
-        model: settings.model,
-        reasoning: settings.reasoning,
-      }),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "AI Prompt 润色失败");
-    if (!data.optimized_prompt?.trim()) throw new Error("AI 没有返回润色后的 Prompt");
-    return data.optimized_prompt.trim();
-  }
-
   async function submitJob() {
     const userPrompt = elements.prompt.value.trim();
     const manualPrompt = elements.manualPrompt.value.trim();
@@ -914,28 +896,27 @@
       return;
     }
     elements.submit.disabled = true;
-    elements.submit.querySelector("span").textContent = manualMode ? "正在提交…" : "AI 润色中…";
+    elements.submit.querySelector("span").textContent = "正在提交…";
 
     try {
-      const finalPrompt = manualMode ? manualPrompt : await optimizePrompt(userPrompt, attachments, frames, settings);
-      elements.submit.querySelector("span").textContent = "正在加入队列…";
+      const finalPrompt = manualMode ? manualPrompt : userPrompt;
       const displayPrompt = userPrompt || finalPrompt;
       const meta = {
         kind: "h3_easy_studio",
-        version: 4,
+        version: 6,
         created_at: Date.now(),
         mode: state.mode,
         prompt: displayPrompt,
         userPrompt,
         promptMode: manualMode ? "manual" : "ai",
         rawPrompt: manualMode ? finalPrompt : "",
-        optimizedPrompt: finalPrompt,
+        optimizedPrompt: manualMode ? finalPrompt : "",
         attachments,
         frames,
         settings,
       };
       const workflow = buildWorkflow(state.mode, finalPrompt, attachments, frames, settings, promptId);
-      const response = await apiFetch("/h3_easy/api/prompt", {
+      const response = await apiFetch(manualMode ? "/h3_easy/api/prompt" : "/h3_easy/api/submit", {
         method: "POST",
         headers: { "Content-Type": "application/json", "Comfy-Usage-Source": "H3 Easy Studio" },
         body: JSON.stringify({
@@ -958,21 +939,21 @@
         userPrompt,
         promptMode: meta.promptMode,
         rawPrompt: meta.rawPrompt,
-        optimizedPrompt: finalPrompt,
+        optimizedPrompt: meta.optimizedPrompt,
         attachments,
         frames,
         settings,
-        status: "pending",
+        status: manualMode ? "pending" : (result.status || "optimizing"),
         number: result.number,
-        stage: "已加入队列",
-        progress: 0,
+        stage: manualMode ? "已加入生成队列" : (result.stage || "等待 AI 润色"),
+        progress: manualMode ? 0 : 2,
         estimatedRunMs: state.estimate?.estimated_run_ms,
         estimatedWaitMs: state.estimate?.estimated_wait_ms,
         queueAhead: state.estimate?.queue_ahead || 0,
       });
       saveLocalJobs();
       renderJobs();
-      showToast("任务已加入队列，可以继续创建下一个");
+      showToast(manualMode ? "任务已加入生成队列，可以继续创建下一个" : "已提交，AI 润色将在后台排队；可以继续构思下一个");
       elements.prompt.value = "";
       elements.manualPrompt.value = "";
       setManualPromptEnabled(false);
@@ -989,7 +970,7 @@
       showToast(error.message || String(error), true);
     } finally {
       elements.submit.disabled = false;
-      elements.submit.querySelector("span").textContent = "加入生成队列";
+      elements.submit.querySelector("span").textContent = "提交到任务队列";
     }
   }
 
@@ -1063,6 +1044,7 @@
       if (!state.authenticated) return;
       const data = await fetchJson("/h3_easy/api/jobs");
       for (const job of data.jobs || []) state.jobs.set(job.id, { ...state.jobs.get(job.id), ...job });
+      state.optimizerCount = Number(data.optimization_remaining || 0);
       elements.queuePill.textContent = `全局队列 ${Number(data.queue_remaining || 0)}`;
       setConnection("online", "服务已连接");
       saveLocalJobs();
@@ -1085,7 +1067,7 @@
 
     if (message.type === "status") {
       const remaining = data.status?.exec_info?.queue_remaining;
-      if (Number.isFinite(remaining)) elements.queuePill.textContent = `全局队列 ${remaining}`;
+      if (Number.isFinite(remaining)) elements.queuePill.textContent = `全局队列 ${remaining + state.optimizerCount}`;
     }
     if (!job) {
       if (["status", "execution_start", "execution_success", "execution_error"].includes(message.type)) setTimeout(syncJobs, 120);
@@ -1122,7 +1104,7 @@
   }
 
   function statusLabel(status) {
-    return ({ pending: "排队中", running: "生成中", completed: "已完成", failed: "失败", cancelled: "已取消", cancelling: "取消中" })[status] || "等待中";
+    return ({ optimizing: "AI 润色中", pending: "排队中", running: "生成中", completed: "已完成", failed: "失败", cancelled: "已取消", cancelling: "取消中" })[status] || "等待中";
   }
 
   function relativeTime(timestamp) {
@@ -1134,6 +1116,11 @@
   }
 
   function jobTimingText(job) {
+    if (job.status === "optimizing") {
+      const elapsed = Date.now() - Number(job.optimizationStartedAt || job.createdAt || Date.now());
+      const queueText = Number(job.optimizerAhead || 0) > 0 ? ` · 前方 ${job.optimizerAhead} 个润色任务` : "";
+      return `${job.stage || "等待 AI 润色"}${queueText} · 已等待 ${formatTimeSpan(elapsed)} · 完成后自动进入生成队列`;
+    }
     if (job.status === "pending") {
       const parts = [Number(job.queueAhead || 0) > 0 ? `前方 ${job.queueAhead} 个任务` : "即将开始"];
       if (Number(job.estimatedWaitMs) > 0) parts.push(`预计等待 ${formatTimeSpan(job.estimatedWaitMs, true)}`);
@@ -1152,6 +1139,7 @@
     }
     const elapsed = Number(job.elapsedMs || (job.startedAt && job.finishedAt ? Number(job.finishedAt) - Number(job.startedAt) : 0));
     if (elapsed > 0) return `${job.status === "cancelled" ? "取消前运行" : "任务耗时"} ${formatTimeSpan(elapsed)}`;
+    if (Number(job.optimizationElapsedMs) > 0) return `AI 润色耗时 ${formatTimeSpan(job.optimizationElapsedMs)}`;
     if (job.status === "cancelled") return "排队时取消 · 未占用生成时间";
     return "暂无耗时记录";
   }
@@ -1368,14 +1356,14 @@
     timing.textContent = jobTimingText(job);
     content.append(top, prompt, meta, timing);
 
-    if (["running", "pending", "cancelling"].includes(job.status)) {
+    if (["optimizing", "running", "pending", "cancelling"].includes(job.status)) {
       const stage = document.createElement("div");
       stage.className = "job-stage";
-      stage.textContent = job.stage || (job.status === "pending" ? "等待前方任务完成" : "正在生成");
+      stage.textContent = job.stage || (job.status === "optimizing" ? "等待 AI 润色" : (job.status === "pending" ? "等待前方任务完成" : "正在生成"));
       const track = document.createElement("div");
       track.className = "progress-track";
       const fill = document.createElement("i");
-      fill.style.setProperty("--progress", `${job.status === "pending" ? 3 : Math.max(4, job.progress || 4)}%`);
+      fill.style.setProperty("--progress", `${job.status === "pending" ? 3 : Math.max(2, job.progress || 2)}%`);
       track.append(fill);
       content.append(stage, track);
     }
@@ -1455,7 +1443,7 @@
         showToast(`${promptKind} 已复制`);
       }));
     }
-    if (["pending", "running"].includes(job.status)) {
+    if (["optimizing", "pending", "running"].includes(job.status)) {
       actions.append(taskButton("取消任务", "danger", () => cancelJob(job)));
     }
     card.append(actions);
@@ -1478,7 +1466,7 @@
 
   function visibleJobs() {
     const all = [...state.jobs.values()].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
-    if (state.filter === "active") return all.filter((job) => ["pending", "running", "cancelling"].includes(job.status));
+    if (state.filter === "active") return all.filter((job) => ["optimizing", "pending", "running", "cancelling"].includes(job.status));
     if (state.filter === "completed") return all.filter((job) => ["completed", "failed", "cancelled"].includes(job.status));
     return all;
   }
@@ -1658,7 +1646,7 @@
     elements.emptyState.classList.toggle("hidden", jobs.length > 0);
     const all = [...state.jobs.values()];
     elements.runningCount.textContent = String(all.filter((job) => ["running", "cancelling"].includes(job.status)).length);
-    elements.pendingCount.textContent = String(all.filter((job) => job.status === "pending").length);
+    elements.pendingCount.textContent = String(all.filter((job) => ["optimizing", "pending"].includes(job.status)).length);
   }
 
   async function randomizeSeed() {

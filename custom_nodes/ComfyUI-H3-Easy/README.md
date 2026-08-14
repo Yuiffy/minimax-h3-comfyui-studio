@@ -44,9 +44,12 @@ throughput across successful jobs on the local machine. Users can remove their o
 pending jobs or interrupt their own currently running job; administrators retain
 access to all jobs.
 
-The normal submit flow optimizes the user's request before enqueueing and stores the
-final prompt in the task record, so it can be viewed or copied as soon as the task is
-queued instead of only after video completion. A compact `Prompt 高级输入` disclosure
+The normal submit flow durably records the request in a SQLite-backed FIFO optimizer
+queue and returns immediately, so the composer can accept another task while prompt
+rewriting runs in the background. The optimized task automatically moves into the
+ComfyUI GPU queue, and its final prompt can be viewed or copied before video completion.
+Queued optimizer work survives page refreshes and service restarts and can be cancelled
+without a late provider response enqueueing the generation. A compact `Prompt 高级输入` disclosure
 also offers a manual passthrough mode for experienced users: the supplied H3 prompt is
 sent unchanged, persisted as the model-effective prompt, and restored by `复用设置`.
 The provider-backed optimize endpoint is authenticated, CSRF-protected, media-owner
