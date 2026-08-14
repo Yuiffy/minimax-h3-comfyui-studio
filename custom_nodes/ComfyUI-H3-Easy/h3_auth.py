@@ -62,6 +62,7 @@ MAX_JOB_LENGTH = 736  # About 30 seconds on H3's 17k+5 frame grid.
 MAX_JOB_STEPS = 16
 MAX_SAFE_GENERATION_WORK = 2_100_000_000
 FALLBACK_JOB_MS = 180_000
+MISSING_JOB_GRACE_MS = 2 * 60 * 1000
 UPSCALE_MODELS = {
     "general_2x": "RealESRGAN_x2plus.pth",
     "general_4x": "RealESRGAN_x4plus.pth",
@@ -1015,6 +1016,7 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
             stage = str(result.get("optimizationStage") or "等待 AI 润色")
             progress = 2
         elif prompt_id in running:
+            result.pop("missingSince", None)
             if started_at is None:
                 started_at = now
             status = "cancelling" if cancel_requested_at else "running"
@@ -1023,11 +1025,13 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
             )
             progress = 5
         elif prompt_id in pending:
+            result.pop("missingSince", None)
             ahead = int(metrics.get("queueAhead", 0))
             status, stage, progress = "pending", (f"前方 {ahead} 个任务" if ahead else "即将开始"), 0
         elif prompt_id in history:
             history_result = _history_result(history[prompt_id])
             result = {**saved_result, **{key: value for key, value in history_result.items() if value is not None}}
+            result.pop("missingSince", None)
             started_at = result.get("startedAt") or started_at
             finished_at = result.get("finishedAt") or finished_at
             if result.get("cancelled"):
@@ -1044,9 +1048,20 @@ def _list_jobs(server, user: dict[str, Any]) -> dict[str, Any]:
         elif status == "failed":
             stage = "AI 润色失败" if meta.get("optimizationFinishedAt") and not meta.get("optimizedPrompt") else "执行失败"
         elif status in {"pending", "running", "cancelling"}:
-            status, stage = "failed", "任务已中断"
-            result = {**result, "error": "服务重启时任务未完成"}
-            finished_at = finished_at or now
+            # ComfyUI removes a completed item from the volatile queue shortly
+            # before its history record becomes visible. Treating that brief gap
+            # as a restart loses successful long-running jobs during finalization.
+            missing_since = int(result.get("missingSince") or 0)
+            if not missing_since:
+                result = {**result, "missingSince": now}
+                stage = "正在确认任务最终状态"
+            elif now - missing_since < MISSING_JOB_GRACE_MS:
+                stage = "正在确认任务最终状态"
+            else:
+                status, stage = "failed", "任务已中断"
+                result = {key: value for key, value in result.items() if key != "missingSince"}
+                result["error"] = "服务重启后任务未恢复"
+                finished_at = finished_at or now
 
         if status in {"completed", "failed", "cancelled"} and finished_at is None:
             finished_at = now
