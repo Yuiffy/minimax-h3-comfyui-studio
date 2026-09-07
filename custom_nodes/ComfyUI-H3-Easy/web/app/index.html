@@ -179,11 +179,15 @@
             </select>
           </label>
           <label>
-            <span>随机种子</span>
+            <span>种子</span>
             <div class="seed-control">
-              <input id="seed-input" type="number" min="0" max="2147483647" value="1785744058">
-              <button type="button" id="random-seed" title="生成随机种子">随机</button>
+              <select id="seed-mode" aria-label="种子模式">
+                <option value="random" selected>随机</option>
+                <option value="manual">手动</option>
+              </select>
+              <input id="seed-input" aria-label="种子数值" type="number" min="0" max="2147483647" step="1" value="1785744058" disabled>
             </div>
+            <small id="seed-hint">每次提交自动随机，复用设置时也会重新随机。</small>
           </label>
         </div>
       </details>

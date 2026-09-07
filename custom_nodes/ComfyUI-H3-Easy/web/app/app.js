@@ -150,7 +150,8 @@
     model: document.querySelector("#model-input"),
     reasoning: document.querySelector("#reasoning-input"),
     seed: document.querySelector("#seed-input"),
-    randomSeed: document.querySelector("#random-seed"),
+    seedMode: document.querySelector("#seed-mode"),
+    seedHint: document.querySelector("#seed-hint"),
     submit: document.querySelector("#submit-job"),
     jobsList: document.querySelector("#jobs-list"),
     emptyState: document.querySelector("#empty-state"),
@@ -623,7 +624,8 @@
       steps: Number(elements.steps.value),
       model: elements.model.value.trim() || "gpt-5.6-luna",
       reasoning: elements.reasoning.value,
-      seed: Math.max(0, Math.min(2147483647, Number(elements.seed.value) || 0)),
+      seedMode: elements.seedMode.value === "manual" ? "manual" : "random",
+      seed: Math.max(0, Math.min(2147483647, Math.floor(Number(elements.seed.value) || 0))),
     };
   }
 
@@ -894,6 +896,10 @@
       showToast(safetyMessage, true);
       document.querySelector(".advanced-panel").open = true;
       return;
+    }
+    if (settings.seedMode === "random") {
+      settings.seed = randomSeed();
+      elements.seed.value = String(settings.seed);
     }
     elements.submit.disabled = true;
     elements.submit.querySelector("span").textContent = "正在提交…";
@@ -1187,6 +1193,8 @@
     if (settings.model) elements.model.value = settings.model;
     if (settings.reasoning) elements.reasoning.value = settings.reasoning;
     if (Number.isFinite(settings.seed)) elements.seed.value = String(settings.seed);
+    elements.seedMode.value = settings.seedMode === "random" ? "random" : "manual";
+    updateSeedMode();
     renderAttachments();
     renderFrames();
     updatePromptCount();
@@ -1649,13 +1657,21 @@
     elements.pendingCount.textContent = String(all.filter((job) => ["optimizing", "pending"].includes(job.status)).length);
   }
 
-  async function randomizeSeed() {
+  function updateSeedMode() {
+    const random = elements.seedMode.value === "random";
+    elements.seed.disabled = random;
+    elements.seedHint.textContent = random
+      ? "每次提交自动随机，复用设置时也会重新随机。"
+      : "使用固定种子，复用设置时保持不变。";
+  }
+
+  function randomSeed() {
     if (globalThis.crypto?.getRandomValues) {
       const buffer = new Uint32Array(1);
       globalThis.crypto.getRandomValues(buffer);
-      elements.seed.value = String(buffer[0] & 0x7fffffff);
+      return buffer[0] & 0x7fffffff;
     } else {
-      elements.seed.value = String(Math.floor(Math.random() * 2147483648));
+      return Math.floor(Math.random() * 2147483648);
     }
   }
 
@@ -1763,7 +1779,7 @@
       updatePromptCount();
       elements.prompt.focus();
     }));
-    elements.randomSeed.addEventListener("click", randomizeSeed);
+    elements.seedMode.addEventListener("change", updateSeedMode);
     [elements.aspect, elements.quality, elements.duration, elements.steps].forEach((input) => {
       input.addEventListener("change", () => { refreshGenerationChoices(); scheduleDraftEstimate(); });
     });
