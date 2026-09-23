@@ -622,7 +622,7 @@
       height,
       duration: Number(elements.duration.value),
       steps: Number(elements.steps.value),
-      model: elements.model.value.trim() || "gpt-5.6-luna",
+      model: elements.model.value.trim() || "gpt-6-luna",
       reasoning: elements.reasoning.value,
       seedMode: elements.seedMode.value === "manual" ? "manual" : "random",
       seed: Math.max(0, Math.min(2147483647, Math.floor(Number(elements.seed.value) || 0))),

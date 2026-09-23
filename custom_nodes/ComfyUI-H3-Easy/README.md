@@ -63,7 +63,7 @@ can only access their own uploaded media, jobs, intermediate prompts, and output
 videos. Administrators can see every H3 task and can open the full ComfyUI UI.
 The first administrator is `admin`; its randomly generated initial password is
 written outside the repository to
-`F:\ai\video\comfyui\secrets\h3_easy_admin_initial_password.txt`.
+`H3_AUTH_DIRECTORY/h3_easy_admin_initial_password.txt` (by default, alongside the ComfyUI installation in `secrets/`).
 
 Administrators can create users, disable accounts, and reset passwords from the
 `用户管理` button in H3 Studio. Loopback access (`127.0.0.1`) is treated as the
@@ -84,8 +84,8 @@ and emits the six required sections. Natural references such as `第一张图` a
 The API key is intentionally never a workflow widget. Configure either:
 
 1. environment variable `H3_OPENAI_API_KEY`; or
-2. `F:\ai\video\comfyui\secrets\h3_openai_api_key.txt` containing the key on its first line.
+2. `H3_OPENAI_API_KEY_FILE` pointing to a server-side file containing the key on its first line.
 
 The provider address is also server-side rather than a workflow widget. It defaults to
-`http://154.89.152.240:8080`; administrators can override it with the
+`http://127.0.0.1:8000`; administrators can override it with the
 `H3_OPENAI_BASE_URL` environment variable before starting ComfyUI.

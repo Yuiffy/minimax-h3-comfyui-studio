@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 
-TARGET = Path(r"F:\ai\video\comfyui\ComfyUI_windows_portable\ComfyUI\models\upscale_models")
+TARGET = Path(os.environ.get("H3_COMFYUI_ROOT", r"F:\ai\video\comfyui\ComfyUI_windows_portable\ComfyUI")) / "models" / "upscale_models"
 MODELS = {
     "RealESRGAN_x2plus.pth": (
         "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",

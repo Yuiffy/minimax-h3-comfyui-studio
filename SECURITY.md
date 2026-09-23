@@ -8,6 +8,6 @@ Do not expose ComfyUI port 8188 directly to the public internet. Use a trusted
 LAN. A reverse proxy requires HTTPS, its own access control, and preservation of
 the external `Host` header; otherwise do not deploy this application that way.
 
-Credentials and runtime databases belong under
-`F:\ai\video\comfyui\secrets` and must never be committed. If a credential is
+Credentials and runtime databases belong under the private `H3_AUTH_DIRECTORY`
+(outside shared folders and this repository) and must never be committed. If a credential is
 accidentally committed, revoke it immediately and rewrite repository history.

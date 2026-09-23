@@ -12,8 +12,8 @@ from pathlib import Path
 
 
 REPO = "Comfy-Org/MiniMax-H3"
-COMFY = Path(r"F:\ai\video\comfyui\ComfyUI_windows_portable\ComfyUI")
-LOG = Path(r"F:\ai\video\logs\minimax_h3_download.log")
+COMFY = Path(os.environ.get("H3_COMFYUI_ROOT", r"F:\ai\video\comfyui\ComfyUI_windows_portable\ComfyUI"))
+LOG = Path(os.environ.get("H3_DOWNLOAD_LOG", str(COMFY / "minimax_h3_download.log")))
 
 FILES = (
     (
@@ -137,7 +137,7 @@ def download(repo_path: str, expected_size: int, expected_sha256: str) -> str:
 
 def main() -> int:
     total = sum(item[1] for item in FILES)
-    log(f"MiniMax H3 download started: {total / 1024**3:.3f} GiB to NVMe F:")
+    log(f"MiniMax H3 download started: {total / 1024**3:.3f} GiB to {COMFY / 'models'}")
     failures: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(FILES)) as pool:
         futures = [pool.submit(download, *item) for item in FILES]

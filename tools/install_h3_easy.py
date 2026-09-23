@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import urllib.parse
 import urllib.request
@@ -9,17 +10,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = "http://127.0.0.1:8188"
-COMFY_ROOT = Path(r"F:\ai\video\comfyui\ComfyUI_windows_portable\ComfyUI")
-TEMPLATE = (
-    Path(r"F:\ai\video\comfyui\ComfyUI_windows_portable\python_embeded\Lib\site-packages")
-    / "comfyui_workflow_templates_json"
-    / "templates"
-    / "video_minimax_h3_r2v.json"
+COMFY_ROOT = Path(os.environ.get("H3_COMFYUI_ROOT", r"F:\ai\video\comfyui\ComfyUI_windows_portable\ComfyUI"))
+SITE_PACKAGES = Path(
+    os.environ.get(
+        "H3_PYTHON_SITE_PACKAGES",
+        str(COMFY_ROOT.parent / "python_embeded" / "Lib" / "site-packages"),
+    )
 )
+TEMPLATE = SITE_PACKAGES / "comfyui_workflow_templates_json" / "templates" / "video_minimax_h3_r2v.json"
 CUSTOM_NODE_SOURCE = ROOT / "custom_nodes" / "ComfyUI-H3-Easy"
 CUSTOM_NODE_TARGET = COMFY_ROOT / "custom_nodes" / "ComfyUI-H3-Easy"
 KEY_EXAMPLE_SOURCE = ROOT / "secrets" / "h3_openai_api_key.example.txt"
-KEY_DIR = Path(r"F:\ai\video\comfyui\secrets")
+KEY_DIR = Path(os.environ.get("H3_AUTH_DIRECTORY", str(COMFY_ROOT.parent.parent / "secrets")))
 KEY_EXAMPLE_TARGET = KEY_DIR / "h3_openai_api_key.example.txt"
 AUTH_DB_TARGET = KEY_DIR / "h3_easy_auth.sqlite3"
 ADMIN_PASSWORD_TARGET = KEY_DIR / "h3_easy_admin_initial_password.txt"
@@ -187,7 +189,7 @@ def build_workflow() -> dict:
         [_output("优化后的 Prompt", "STRING"), _output("调用状态", "STRING")],
         [
             DEFAULT_PROMPT,
-            "gpt-5.6-luna",
+            "gpt-6-luna",
             "xhigh",
             True,
             "auto",
@@ -266,6 +268,13 @@ def _get_user_file(path: str) -> dict:
 
 
 def install() -> None:
+    if not COMFY_ROOT.joinpath("main.py").is_file():
+        raise FileNotFoundError(f"ComfyUI not found: {COMFY_ROOT}; set H3_COMFYUI_ROOT")
+    if not TEMPLATE.is_file():
+        raise FileNotFoundError(
+            f"MiniMax H3 workflow template not found: {TEMPLATE}; "
+            "update ComfyUI or set H3_PYTHON_SITE_PACKAGES"
+        )
     CUSTOM_NODE_TARGET.mkdir(parents=True, exist_ok=True)
     shutil.copytree(CUSTOM_NODE_SOURCE, CUSTOM_NODE_TARGET, dirs_exist_ok=True)
     KEY_DIR.mkdir(parents=True, exist_ok=True)

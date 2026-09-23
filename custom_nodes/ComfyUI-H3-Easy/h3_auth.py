@@ -29,7 +29,7 @@ from .h3_images import IMAGE_EXTENSIONS, save_uploaded_image
 COOKIE_NAME = "h3_easy_session"
 SESSION_SECONDS = 12 * 60 * 60
 PASSWORD_ITERATIONS = 310_000
-AUTH_ROOT = Path(os.environ.get("H3_AUTH_DIRECTORY", r"F:\ai\video\comfyui\secrets"))
+AUTH_ROOT = Path(os.environ.get("H3_AUTH_DIRECTORY", str(Path(__file__).resolve().parents[2] / "secrets")))
 DB_PATH = AUTH_ROOT / "h3_easy_auth.sqlite3"
 INITIAL_ADMIN_PASSWORD_PATH = AUTH_ROOT / "h3_easy_admin_initial_password.txt"
 ALLOWED_NODE_TYPES = {
@@ -871,7 +871,7 @@ async def _run_prompt_optimization(server, prompt_id: str, optimize_prompt) -> N
             output = await optimize_prompt(
                 user_prompt=str(optimizer.get("user_prompt", "")),
                 reference_manifest=str(optimizer.get("reference_manifest", "")),
-                model=str(optimizer.get("model", "gpt-5.6-luna")),
+                model=str(optimizer.get("model", "gpt-6-luna")),
                 reasoning_effort=str(optimizer.get("reasoning", "xhigh")),
                 enable_optimizer=True,
                 api_mode="auto",
@@ -1247,7 +1247,7 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
             return web.json_response({"error": "Prompt 润色服务尚未加载"}, status=503)
         data = await request.json()
         user_prompt = str(data.get("user_prompt", "")).strip()
-        model = str(data.get("model", "gpt-5.6-luna")).strip()
+        model = str(data.get("model", "gpt-6-luna")).strip()
         reasoning = str(data.get("reasoning", "xhigh")).strip()
         if not user_prompt:
             return web.json_response({"error": "请先输入视频需求"}, status=400)
@@ -1365,7 +1365,7 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
             prompt_id = str(uuid.UUID(str(data.get("prompt_id") or uuid.uuid4())))
             user_prompt = str(meta.get("userPrompt") or meta.get("prompt") or "").strip()
             settings = meta.get("settings") or {}
-            model = str(settings.get("model") or "gpt-5.6-luna").strip()
+            model = str(settings.get("model") or "gpt-6-luna").strip()
             reasoning = str(settings.get("reasoning") or "xhigh").strip()
             if not user_prompt or len(user_prompt) > 30_000 or not model or len(model) > 200:
                 raise ValueError("Prompt 或模型名称无效")

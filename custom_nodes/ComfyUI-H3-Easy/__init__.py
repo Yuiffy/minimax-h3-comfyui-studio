@@ -44,12 +44,15 @@ MAX_REFERENCE_SECONDS = 15.0
 DEFAULT_KEY_FILE = Path(
     os.environ.get(
         "H3_OPENAI_API_KEY_FILE",
-        r"F:\ai\video\comfyui\secrets\h3_openai_api_key.txt",
+        str(
+            Path(os.environ.get("H3_AUTH_DIRECTORY", str(Path(__file__).resolve().parents[2] / "secrets")))
+            / "h3_openai_api_key.txt"
+        ),
     )
 )
 DEFAULT_PROVIDER_BASE_URL = os.environ.get(
     "H3_OPENAI_BASE_URL",
-    "http://154.89.152.240:8080",
+    "http://127.0.0.1:8000",
 ).strip()
 DEFAULT_REFERENCE_ITEMS_JSON = json.dumps(
     [
@@ -384,7 +387,7 @@ class H3OpenAICompatiblePromptOptimizer(io.ComfyNode):
                     default="让参考角色在清晨的工作台上醒来，环顾四周后挥手。保持角色一致，并生成自然的环境声和机械动作音。",
                 ),
                 io.String.Input("reference_manifest", display_name="引用清单", force_input=True),
-                io.String.Input("model", display_name="模型", default="gpt-5.6-luna"),
+                io.String.Input("model", display_name="模型", default="gpt-6-luna"),
                 io.Combo.Input(
                     "reasoning_effort",
                     display_name="思考强度",

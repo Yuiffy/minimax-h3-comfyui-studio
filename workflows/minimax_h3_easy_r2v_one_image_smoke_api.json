@@ -37,7 +37,7 @@
     "inputs": {
       "user_prompt": "Use the reference character as the exact identity and material reference. The tiny brass robot wakes on a wooden workbench at dawn, looks around, and waves once. Keep the same face, proportions, blue glowing eyes, and brass surface. Locked cinematic camera, warm sunbeam and floating dust. Audio: a soft mechanical chime, quiet servo movements, and gentle morning room ambience. No text, subtitles, logos, or watermark.",
       "reference_manifest": ["5", 1],
-      "model": "gpt-5.6-luna",
+      "model": "gpt-6-luna",
       "reasoning_effort": "xhigh",
       "enable_optimizer": false,
       "api_mode": "auto",
