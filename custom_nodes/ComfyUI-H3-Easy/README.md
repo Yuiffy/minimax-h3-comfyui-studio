@@ -4,6 +4,7 @@ Local convenience nodes for MiniMax H3 reference-to-video:
 
 - one mixed-media picker for up to 9 images, 3 videos, 3 standalone audio files, and 12 selected files total;
 - image thumbnails, playable video/audio previews, and per-item reference badges that insert into the user prompt when clicked;
+- uploaded images (including JFIF/JPE) are normalized to PNG for previews and model inputs; AVIF/HEIC/HEIF work when the installed Pillow build provides a decoder. Animated images use the first frame;
 - automatic `<Picture i>`, `<Video i>`, and `<Audio i>` manifest generation;
 - OpenAI-compatible prompt optimization with configurable base URL, model, and reasoning effort;
 - an in-node, persistent preview/copy panel for the optimized intermediate prompt;

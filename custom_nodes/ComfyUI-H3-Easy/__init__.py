@@ -28,6 +28,7 @@ from comfy_extras.nodes_upscale_model import ImageUpscaleWithModel, UpscaleModel
 from server import PromptServer
 
 from .h3_auth import register_h3_auth
+from .h3_images import IMAGE_EXTENSIONS, save_uploaded_image
 
 
 WEB_DIRECTORY = "./web"
@@ -61,7 +62,6 @@ DEFAULT_REFERENCE_ITEMS_JSON = json.dumps(
     ensure_ascii=False,
 )
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"}
 H3_UPSCALE_MODELS = {
@@ -749,7 +749,7 @@ async def h3_easy_upload(request):
 
     suffix = Path(original_name).suffix.lower()
     stem = re.sub(r"[^0-9A-Za-z._-]+", "_", Path(original_name).stem).strip("._") or "reference"
-    filename = f"{uuid.uuid4().hex[:12]}_{stem[:80]}{suffix}"
+    filename = f"{uuid.uuid4().hex[:12]}_{stem[:80]}{'.png' if kind == 'image' else suffix}"
     subfolder = Path("h3_easy") / kind
     output_dir = Path(folder_paths.get_input_directory()) / subfolder
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -760,8 +760,14 @@ async def h3_easy_upload(request):
     except ValueError:
         return web.json_response({"error": "上传路径无效"}, status=403)
 
-    with target.open("wb") as destination:
-        shutil.copyfileobj(upload.file, destination, length=1024 * 1024)
+    try:
+        if kind == "image":
+            save_uploaded_image(upload.file, target)
+        else:
+            with target.open("wb") as destination:
+                shutil.copyfileobj(upload.file, destination, length=1024 * 1024)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
 
     stored_name = (subfolder / filename).as_posix()
     try:

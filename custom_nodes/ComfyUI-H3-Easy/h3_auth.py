@@ -23,6 +23,8 @@ import folder_paths
 import nodes
 from aiohttp import web
 
+from .h3_images import IMAGE_EXTENSIONS, save_uploaded_image
+
 
 COOKIE_NAME = "h3_easy_session"
 SESSION_SECONDS = 12 * 60 * 60
@@ -405,7 +407,7 @@ def _safe_media_path(name: str, output: bool = False) -> Path:
 
 def _kind_from_filename(filename: str) -> str | None:
     suffix = Path(filename).suffix.lower()
-    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}:
+    if suffix in IMAGE_EXTENSIONS:
         return "image"
     if suffix in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
         return "video"
@@ -1206,12 +1208,18 @@ def register_h3_auth(server, optimize_prompt=None) -> None:
             return web.json_response({"error": f"不支持的文件类型: {original_name}"}, status=400)
         suffix = Path(original_name).suffix.lower()
         stem = re.sub(r"[^0-9A-Za-z._-]+", "_", Path(original_name).stem).strip("._") or "reference"
-        filename = f"{uuid.uuid4().hex[:12]}_{stem[:80]}{suffix}"
+        filename = f"{uuid.uuid4().hex[:12]}_{stem[:80]}{'.png' if kind == 'image' else suffix}"
         subfolder = Path("h3_easy") / f"user_{user['id']}" / kind
         target = (Path(folder_paths.get_input_directory()) / subfolder / filename).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("wb") as destination:
-            shutil.copyfileobj(item.file, destination, length=1024 * 1024)
+        try:
+            if kind == "image":
+                save_uploaded_image(item.file, target)
+            else:
+                with target.open("wb") as destination:
+                    shutil.copyfileobj(item.file, destination, length=1024 * 1024)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         try:
             metadata = _media_metadata(target, kind)
         except av.error.FFmpegError as exc:

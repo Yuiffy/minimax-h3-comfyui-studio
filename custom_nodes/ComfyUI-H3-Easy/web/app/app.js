@@ -265,7 +265,7 @@
     const mimeKind = String(file.type || "").split("/")[0];
     if (["image", "video", "audio"].includes(mimeKind)) return mimeKind;
     const extension = (String(file.name).match(/\.[^.]+$/)?.[0] || "").toLowerCase();
-    if ([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"].includes(extension)) return "image";
+    if ([".png", ".jpg", ".jpeg", ".jfif", ".jpe", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif", ".heic", ".heif"].includes(extension)) return "image";
     if ([".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"].includes(extension)) return "video";
     if ([".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"].includes(extension)) return "audio";
     return null;

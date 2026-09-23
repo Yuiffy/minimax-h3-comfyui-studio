@@ -16,7 +16,7 @@ function kindFromFile(file) {
     const top = (file.type || "").split("/")[0];
     if (["image", "video", "audio"].includes(top)) return top;
     const extension = (file.name.match(/\.[^.]+$/)?.[0] || "").toLowerCase();
-    if ([".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"].includes(extension)) return "image";
+    if ([".png", ".jpg", ".jpeg", ".jfif", ".jpe", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif", ".heic", ".heif"].includes(extension)) return "image";
     if ([".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"].includes(extension)) return "video";
     if ([".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"].includes(extension)) return "audio";
     return null;
@@ -304,7 +304,7 @@ app.registerExtension({
             const picker = document.createElement("input");
             picker.type = "file";
             picker.multiple = true;
-            picker.accept = "image/*,video/*,audio/*,.mkv,.m4v,.flac,.wav,.mp3,.m4a,.aac,.ogg,.opus";
+            picker.accept = "image/*,.jfif,.jpe,.avif,.heic,.heif,video/*,audio/*,.mkv,.m4v,.flac,.wav,.mp3,.m4a,.aac,.ogg,.opus";
             picker.style.display = "none";
             document.body.appendChild(picker);
 
