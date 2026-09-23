@@ -1,34 +1,38 @@
 # MiniMax H3 ComfyUI Studio
 
-**在自己的 ComfyUI 上用接近「即梦」的方式创作视频，并让局域网伙伴注册账号一起使用。**
+**Create videos with your local MiniMax H3 model in a simple, Dreamina-like studio — and invite people on your LAN to sign up and use it.**
 
-本项目把本地 MiniMax H3 的节点工作流封装成独立网页：描述想法、上传参考素材、提交任务、等待排队、预览和下载带原生音频的视频。模型和素材留在你自己的机器上；不需要另起一套 Django、前端或数据库服务。它是社区项目，不是即梦或 MiniMax 的官方客户端。
+[**English**](README.md) | [简体中文](README.zh-CN.md)
 
-> 运行 H3 仍需要合适的 NVIDIA GPU、足够的内存和磁盘空间。网页让创作更简单，不会降低模型自身的算力需求。
+This project turns ComfyUI's H3 node workflows into a focused creation page: describe a scene, add references, submit jobs, watch the queue, and preview or download videos with native audio. Your models and media stay on your own machine. No separate web server or database service is required. This is an independent community project, not an official Dreamina or MiniMax client.
 
-## 为什么用它
+> H3 still requires a suitable NVIDIA GPU, memory, and fast local storage. The simpler UI does not reduce the model's compute requirements.
 
-| 创作体验 | 本项目提供什么 |
+## Demo
+
+![Synthetic walkthrough: open studio, add a reference and prompt, then view the queue](docs/demo/walkthrough.gif)
+
+![Studio with a fictional reference image and example prompt](docs/demo/compose.png)
+
+This is a **synthetic UI walkthrough** captured from an isolated read-only preview of the actual frontend. The character, account label, prompt, and queued job are fictional. No real user data, uploaded media, generation, or model output is shown.
+
+## Why this project?
+
+| Experience | What you get |
 | --- | --- |
-| 少碰节点图 | 在 `/h3_easy/app` 填想法、选素材和参数；管理员仍能回到 ComfyUI 节点界面 |
-| 团队共用一台 GPU | 局域网用户自助注册，各自查看自己的素材、任务、Prompt 和视频；管理员管理用户与全局队列 |
-| 连续创作 | 提交后立即返回，AI 润色与 GPU 生成分别排队；可看队位、预估耗时、历史记录、取消与复用设置 |
-| 丰富的 H3 输入 | 文生视频、首帧/首尾帧，以及最多 9 图、3 视频、3 音频（总计不超过 12 个）的多参考创作 |
-| 成片交付 | 视频含 H3 原生音频，可预览、下载，并另建 1080p / 1440p / 4K AI 高清化任务（需额外模型） |
+| Create instead of wiring nodes | A dedicated page at `/h3_easy/app`; administrators can still open ComfyUI's node editor |
+| Share one GPU on a trusted LAN | Self-registration, per-user media/jobs/prompts/videos, admin user management, and a shared queue |
+| Keep ideas flowing | Submit multiple jobs without waiting for prompt optimization; see position, ETA, history, cancellation, and reusable settings |
+| Use H3's inputs | Text-to-video, first/optional last frame, or multi-reference with up to 9 images, 3 videos, and 3 audio files (12 total) |
+| Deliver finished videos | Native audio, inline preview/download, and optional separate AI upscale jobs to 1080p, 1440p, or 4K |
 
-与单用户的 H3 网页不同，这里重点是 **ComfyUI 原生部署 + 类产品化创作台 + 局域网账号隔离**。它不是云端托管服务，也不承诺与商业产品相同的效果或速度。
+The focus is **native ComfyUI deployment + a product-like creative workflow + LAN account isolation**, not another hosted H3 service. Neither speed nor output quality is promised to match a commercial product.
 
-## 演示
+## Quick start (Windows / ComfyUI Portable)
 
-`注册 / 登录 → 添加素材 → 用自然语言描述视频 → 可选 AI 润色 → 查看排队与 ETA → 预览 / 下载 → 可选 AI 高清化`
+1. **Prepare ComfyUI.** Install and update [ComfyUI](https://github.com/comfyanonymous/ComfyUI). Make sure your version includes `comfy_extras.nodes_minimax_h3` and `comfy_api.latest`, and responds at `http://127.0.0.1:8188`. The five H3 model files below total approximately **59 GiB**; allow additional SSD space for caches and outputs. The ComfyUI Python environment must also import `av` (PyAV).
 
-目前仓库没有公开演示截图或 GIF；欢迎在实际部署后补充经过授权、无隐私素材的演示。
-
-## 快速部署（Windows / ComfyUI Portable）
-
-1. **准备 ComfyUI。** 安装并更新 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)，确认版本自带 `comfy_extras.nodes_minimax_h3` 和 `comfy_api.latest`，且可以在本机 `http://127.0.0.1:8188` 打开。准备足够 SSD 空间：下面五个 H3 权重合计约 **59 GiB**，另需运行时缓存和输出空间。Python 环境需能导入 `av`（PyAV）；普通非 Portable 安装还须自行确保依赖可用。
-
-2. **克隆仓库并设置路径。** 在 PowerShell 运行；把示例路径替换成自己的实际目录。以下环境变量在本次 PowerShell 会话有效，启动 ComfyUI 时也要设置对应的运行时变量。
+2. **Clone and set paths.** Replace the example paths with yours in PowerShell. These environment variables live only in the current shell; set the runtime variables again when you start ComfyUI.
 
    ```powershell
    git clone https://github.com/Yuiffy/minimax-h3-comfyui-studio.git
@@ -39,61 +43,61 @@
    $py = 'D:\ComfyUI_windows_portable\python_embeded\python.exe'
    ```
 
-   `H3_AUTH_DIRECTORY` 应在仓库和 ComfyUI 的公开/共享目录之外，且只允许管理员读取。非 Portable 环境把 `$py` 改为运行 ComfyUI 的 Python，并把 `H3_PYTHON_SITE_PACKAGES` 指向安装了 `comfyui_workflow_templates_json` 的 site-packages 目录。
+   Keep `H3_AUTH_DIRECTORY` outside the repository and shared directories, with access limited to the administrator. For a non-Portable installation, use the Python environment running ComfyUI and locate the installed `comfyui_workflow_templates_json` package in its site-packages.
 
-3. **下载 H3 模型并安装扩展。** 脚本使用 `curl.exe`，支持续传并校验大小和 SHA-256。也可以手动放置下表文件，再执行安装脚本。安装时 ComfyUI 需已在 `127.0.0.1:8188` 运行，以便导入并收藏示例工作流。
+3. **Download weights and install the extension.** The downloader uses `curl.exe`, resumes partial downloads, and checks file size and SHA-256. If you already have the exact files below, skip the download. ComfyUI must be running locally during installation to import and favorite the example workflow.
 
    ```powershell
    & $py .\tools\download_minimax_h3.py
    & $py .\tools\install_h3_easy.py
    ```
 
-   如需高清化，另运行 `& $py .\tools\download_h3_upscale_models.py`。Hugging Face 需要认证时，可设置 `HF_TOKEN` 或 `HUGGINGFACE_HUB_TOKEN`。
+   For optional AI upscaling, also run `& $py .\tools\download_h3_upscale_models.py`. Set `HF_TOKEN` or `HUGGINGFACE_HUB_TOKEN` if Hugging Face authentication is required.
 
-4. **设置运行时目录并重启 ComfyUI。** 在启动 ComfyUI 的终端设置相同的 `H3_AUTH_DIRECTORY`，然后按原有方式启动 ComfyUI。建议首次先以本机地址验证；要供可信局域网使用，启动参数增加 `--listen 0.0.0.0 --port 8188`，并仅在防火墙中允许可信局域网访问。访问：
+4. **Restart ComfyUI.** Set the same `H3_AUTH_DIRECTORY` in the shell that starts ComfyUI. Test locally first. To serve a **trusted LAN**, start ComfyUI with `--listen 0.0.0.0 --port 8188` and limit firewall access to that LAN.
 
-   - 本机：`http://127.0.0.1:8188/h3_easy/app`
-   - 局域网：`http://<运行 ComfyUI 的电脑局域网 IP>:8188/h3_easy/app`
+   - Local: `http://127.0.0.1:8188/h3_easy/app`
+   - LAN: `http://<your ComfyUI host's LAN IP>:8188/h3_easy/app`
 
-5. **首次登录。** 首次启动会创建管理员 `admin`；随机密码写在 `$env:H3_AUTH_DIRECTORY\h3_easy_admin_initial_password.txt`。妥善保存并限制权限。其他人可在登录页自助注册普通账号；管理员可在“用户管理”中管理账号。`127.0.0.1` 是本机管理员恢复入口，不能把它当作远程认证隔离边界。
+5. **Sign in.** The first startup creates `admin` and writes a random initial password to `H3_AUTH_DIRECTORY/h3_easy_admin_initial_password.txt`. Restrict access to this file. Others can self-register ordinary accounts from the login page; administrators can manage users. Local loopback (`127.0.0.1`) is an administrator recovery path, **not** a remote security boundary.
 
-已有模型时无需重复下载。更新代码可运行 `git pull --ff-only`，在队列空闲时重新执行安装脚本并重启 ComfyUI。安装脚本会复制扩展、导入并收藏工作流；不会提交运行时数据库或密码。
+To update, run `git pull --ff-only`, rerun the installer when the queue is idle, then restart ComfyUI. The installer copies the extension and imports the example workflow; it does not publish your credentials or account database.
 
-### 模型放置
+### Required models
 
-下载器从 [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) 获取权重；只在本地下载，仓库不包含模型。
+The downloader obtains weights from [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3). No model files are included in this repository.
 
-| ComfyUI 下的目录 | 文件 | 用途 |
+| Directory under ComfyUI | File | Purpose |
 | --- | --- | --- |
-| `models/diffusion_models/` | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | 多参考 |
-| `models/diffusion_models/` | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 文生/首帧/首尾帧 |
-| `models/text_encoders/` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 文本编码 |
-| `models/vae/` | `minimax_h3_video_vae_fp16.safetensors` | 视频解码 |
-| `models/vae/` | `minimax_h3_audio_vae_fp32.safetensors` | 音频解码 |
+| `models/diffusion_models/` | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | Multi-reference |
+| `models/diffusion_models/` | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | Text / first / last frame |
+| `models/text_encoders/` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | Text encoder |
+| `models/vae/` | `minimax_h3_video_vae_fp16.safetensors` | Video VAE |
+| `models/vae/` | `minimax_h3_audio_vae_fp32.safetensors` | Audio VAE |
 
-高清化可选模型会自动下载到 `models/upscale_models/`：`RealESRGAN_x2plus.pth`、`RealESRGAN_x4plus.pth`、`realesr-animevideov3.pth`。请遵守上游模型和依赖各自的使用条款。
+The optional upscale downloader adds `RealESRGAN_x2plus.pth`, `RealESRGAN_x4plus.pth`, and `realesr-animevideov3.pth` to `models/upscale_models/`. Follow the applicable upstream model and dependency terms.
 
-## 使用与配置
+## Usage and configuration
 
-- **创作模式：** 文生视频、首帧必选/尾帧可选的 FL2VA，以及多图/视频/音频的 REF2VA。页面支持快速、均衡、原生高画质三档，2–30 秒及 4–16 步；20/30 秒为实验选项。浏览器与服务端均会限制过高负载的组合。
-- **Prompt 润色可选：** 有 OpenAI-compatible 服务时，在启动 ComfyUI 前设置 `H3_OPENAI_BASE_URL`（例如 `http://127.0.0.1:8000`）和 `H3_OPENAI_API_KEY`，或用 `H3_OPENAI_API_KEY_FILE` 指向服务端密钥文件。网页中选用服务实际支持的模型；本项目不提供第三方 API Key。没有 Provider 时，展开“Prompt 高级输入”选择跳过 AI 润色，手动提供最终 H3 Prompt。
-- **任务与存储：** 任务、账号与估算数据存于 `H3_AUTH_DIRECTORY/h3_easy_auth.sqlite3`；素材、输出遵循 ComfyUI 的输入/输出目录。管理员可见全局任务，普通账号只可见自己的内容。
-- **资源与安全：** 这是可信局域网部署，不应把 `8188` 直接暴露到公网。本机 loopback 可恢复管理员；如需远程或公网使用，须另行设计 HTTPS、代理鉴权、Host 转发和安全隔离，见 [SECURITY.md](SECURITY.md)。
+- **Modes:** Text-to-video, first-frame/optional-last-frame FL2VA, or image/video/audio REF2VA. Choose fast, balanced, or native-resolution presets; 2–30 seconds and 4–16 sampling steps. The 20/30-second options are experimental. Both client and server reject unsafe workload combinations.
+- **Optional prompt rewriting:** Before starting ComfyUI, set `H3_OPENAI_BASE_URL` (for example `http://127.0.0.1:8000`) and `H3_OPENAI_API_KEY`, or point `H3_OPENAI_API_KEY_FILE` to a server-side key file. Choose a model supported by your OpenAI-compatible provider. No provider or key is bundled. Without one, expand “Prompt 高级输入” and choose “跳过 AI 润色” to supply the final H3 prompt manually.
+- **Storage:** Accounts, jobs, and estimates live in `H3_AUTH_DIRECTORY/h3_easy_auth.sqlite3`. Uploaded media and outputs use ComfyUI's input/output directories. Ordinary users only see their own content; admins can inspect the global queue.
+- **Security:** Intended for a trusted LAN. **Do not expose port 8188 directly to the public internet.** A remote or public deployment needs additional HTTPS, proxy authentication, Host forwarding, and isolation; see [SECURITY.md](SECURITY.md).
 
-## 架构与排查
+## Architecture and troubleshooting
 
-`浏览器 → ComfyUI /h3_easy/app 与受保护 API → SQLite 队列 → H3 原生节点 / GPU → ComfyUI 输出`。AI 润色队列先持久化，再进入生成队列；断线刷新可恢复任务，队列预估按本机历史完成任务校准。
+`Browser → ComfyUI /h3_easy/app + protected API → SQLite queue → native H3 nodes / GPU → ComfyUI output`. The prompt optimization queue is persisted before GPU submission; browser refreshes do not discard queued work, and ETA adapts to completed jobs on your hardware.
 
-- 页面无法连接：检查 ComfyUI 是否已重启并加载扩展、端口和 Windows 防火墙；确认访问的是 `/h3_easy/app`。
-- 安装器报告找不到模板：更新 ComfyUI，核对 `H3_PYTHON_SITE_PACKAGES` 中的 `comfyui_workflow_templates_json/templates/video_minimax_h3_r2v.json`。
-- 找不到模型：核对文件名及上表位置；重新运行下载器校验。模型较大，先确认 SSD 剩余空间。
-- Prompt Provider 失败：核对密钥、服务地址和所选模型；不需要润色时可改为手动 Prompt。
-- 普通用户打不开完整节点界面：这是预期的隐私限制；管理员从本机登录后可进入。
+- Can't connect: restart ComfyUI after installation, check the port and firewall, and use `/h3_easy/app`.
+- Missing workflow template: update ComfyUI and check `H3_PYTHON_SITE_PACKAGES/comfyui_workflow_templates_json/templates/video_minimax_h3_r2v.json`.
+- Missing model: check exact filenames and directories above, and rerun the downloader to verify hashes and available SSD space.
+- Provider error: check your key, base URL, and model name, or switch to manual H3 prompt input.
+- Ordinary users cannot open the full node editor: this is intentional; administrators can access it from the local host.
 
-代码入口：`custom_nodes/ComfyUI-H3-Easy/web/app/` 为网页，`h3_auth.py` 管理账号和任务，`tools/install_h3_easy.py` 负责安装。请不要把密钥、账号库、素材和模型文件提交到仓库；`.gitignore` 已排除常见运行时文件，但推送前仍需检查 `git status`。
+The frontend is in `custom_nodes/ComfyUI-H3-Easy/web/app/`, accounts and jobs in `h3_auth.py`, and the installer in `tools/install_h3_easy.py`. Do not commit secrets, user databases, media, or weights. `.gitignore` covers common runtime files, but always inspect `git status` before publishing.
 
-## 许可证与贡献
+## License and contributions
 
-本仓库原创代码以 [GNU GPL v3.0（仅此版本，GPL-3.0-only）](LICENSE) 发布。可以使用、修改和分发；分发本项目或其修改版时须遵守 GPLv3 的源码与许可要求。仓库不包含 MiniMax H3 模型权重；模型、ComfyUI 和其他第三方依赖分别受其各自许可证或使用条款约束，本许可证不替它们重新授权。
+Original code in this repository is licensed under [GNU GPL v3.0 only (GPL-3.0-only)](LICENSE). Distribution of this project or modified versions must comply with GPLv3's source and notice requirements. MiniMax H3 weights, ComfyUI, and other third-party dependencies retain their own licenses and terms; this repository does not relicense them.
 
-欢迎提交 Issue 或 PR，尤其是不同硬件配置的部署反馈、界面改进与脱敏演示。
+Issues and PRs are welcome, especially hardware-specific setup feedback, UI improvements, and privacy-safe demonstrations.
