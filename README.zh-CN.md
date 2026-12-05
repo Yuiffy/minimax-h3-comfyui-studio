@@ -1,5 +1,7 @@
 # MiniMax H3 ComfyUI Studio
 
+本分支新增 Tela 本机创作台，支持生图、首尾帧和多参考视频。安装方式和参数见 [Tela 使用指南](docs/tela.md)。
+
 [English](README.md) | **简体中文**
 
 **在自己的 ComfyUI 上用接近「即梦」的方式创作视频，并让局域网伙伴注册账号一起使用。**

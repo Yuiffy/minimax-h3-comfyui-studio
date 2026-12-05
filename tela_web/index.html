@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>H3 本地创作台 · Tela</title>
+  <link rel="stylesheet" href="/static/studio.css">
+  <script src="/static/studio.js" defer></script>
+</head>
+<body>
+  <header><strong>H3 本地创作台</strong><span id="health" role="status">检查模型中</span></header>
+  <main>
+    <section aria-labelledby="compose-title">
+      <h1 id="compose-title">生成图片与视频</h1>
+      <form id="composer">
+        <label>生成模式<select id="mode" name="mode">
+          <option value="fl2va">视频 · 文本 / 首尾帧</option>
+          <option value="ref2va">视频 · 多参考</option>
+          <option value="image">图片 · 文生图 / 参考图</option>
+        </select></label>
+        <div id="anchors" class="fields">
+          <label>首帧<input id="first" type="file" accept="image/*"></label>
+          <label>尾帧<input id="last" type="file" accept="image/*"></label>
+        </div>
+        <div id="reference-panel" hidden>
+          <label>参考素材<input id="refs" type="file" multiple accept="image/*,video/*,audio/*"></label>
+          <p id="reference-help">按添加顺序在提示词中使用 &lt;Picture 1&gt;、&lt;Picture 2&gt;。可添加一个视频导引和一个音频文件。</p>
+          <div id="reference-sizes"></div>
+        </div>
+        <label>生成要求<textarea id="prompt" rows="6" maxlength="30000" required></textarea></label>
+        <div class="fields">
+          <label>宽度<input type="number" id="width" min="128" max="4096" step="32" value="512" required></label>
+          <label>高度<input type="number" id="height" min="128" max="4096" step="32" value="288" required></label>
+          <label>种子<input type="number" id="seed" min="-1" max="9007199254740991" step="1" value="-1" required></label>
+        </div>
+        <div id="video-options">
+          <div class="fields">
+            <label>时长<select id="frames">
+              <option value="56">2.33 秒</option><option value="73">3.04 秒</option>
+              <option value="124">5.17 秒</option><option value="192">8.00 秒</option>
+              <option value="243">10.13 秒</option><option value="362">15.08 秒</option>
+            </select></label>
+            <label>音频<select id="audio"><option value="generate">生成声音</option>
+              <option value="none">无声</option><option value="forced">沿用导引声音</option>
+            </select></label>
+            <label>采样<select id="profile"><option value="turbo">Turbo 8 步</option>
+              <option value="base">基础采样</option></select></label>
+          </div>
+          <details><summary>高级参数</summary>
+            <div class="fields">
+              <label>基础采样步数<input id="steps" type="number" min="4" max="50" value="25"></label>
+              <label>提示词强度（CFG）<input id="cfg" type="number" min="1" max="8" step="0.1" value="1"></label>
+              <label>编码质量（CRF）<input id="crf" type="number" min="0" max="51" value="16"></label>
+            </div>
+            <label>负面提示词<textarea id="negative" rows="2" maxlength="30000"></textarea></label>
+          </details>
+        </div>
+        <button id="submit" type="submit">提交生成</button>
+        <output id="message" aria-live="polite"></output>
+      </form>
+    </section>
+    <section aria-labelledby="jobs-title">
+      <h2 id="jobs-title">生成记录</h2>
+      <div id="jobs"><p>正在读取记录</p></div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,5 +1,7 @@
 # MiniMax H3 ComfyUI Studio
 
+This branch adds a local Tela studio for both image and video generation, including text, first and last frames, and multiple image references. See the [Tela setup guide](docs/tela.md).
+
 **Create videos with your local MiniMax H3 model in a simple, Dreamina-like studio — and invite people on your LAN to sign up and use it.**
 
 [**English**](README.md) | [简体中文](README.zh-CN.md)
